@@ -1,0 +1,40 @@
+name: gate1-explore4-distribution
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  distribution:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Install distribution build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git python3 python3-pip python3-venv ca-certificates \
+            mmdebstrap debootstrap arch-test qemu-user-static binfmt-support debian-archive-keyring \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
+            openssh-client fakeroot rsync cpio gzip xz-utils zstd e2fsprogs \
+            meson ninja-build pkg-config libglib2.0-dev libglib2.0-dev-bin gettext xsltproc
+          (sudo systemctl restart systemd-binfmt || true) 2>/dev/null
+          (sudo update-binfmts --enable qemu-aarch64 || true) 2>/dev/null
+          ls /proc/sys/fs/binfmt_misc/ | grep -i aarch64 || true
+      - name: Clone reimuks pinned + kernel submodule
+        run: |
+          git clone https://github.com/Yeamika/reimuks.git reimuks
+          cd reimuks
+          git checkout b4b2d26e27322440425821bc52db46013c30fd40
+          git submodule update --init --depth=1 devices/w202ds/kernel
+      - name: Run distribution build (debian/trixie)
+        run: |
+          cd reimuks
+          set +e
+          timeout 12000 python3 scripts/distribution.py --distribution debian/trixie 2>&1 | tail -80
+          echo "exit=${PIPESTATUS[0]}"
+      - name: Find sdk/desktop sysroot
+        if: always()
+        run: |
+          cd reimuks
+          ls -la build/distributions/debian/trixie/arm64 2>/dev/null || true
+          find build/distributions -maxdepth 5 -type d -name 'desktop' 2>/dev/null | head
