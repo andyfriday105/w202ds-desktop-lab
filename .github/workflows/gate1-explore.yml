@@ -1,0 +1,32 @@
+name: gate1-explore
+on: workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  explore:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Clone reimuks pinned + kernel submodule
+        run: |
+          git clone https://github.com/Yeamika/reimuks.git reimuks
+          cd reimuks
+          git checkout b4b2d26e27322440425821bc52db46013c30fd40
+          git submodule update --init --depth=1 devices/w202ds/kernel
+      - name: Baseline --plan (expect fail: missing layer receipts)
+        run: |
+          cd reimuks
+          set +e
+          python3 reimuks.py --board w202ds --preset debian-kde-remote --target rootfs --plan 2>&1 | head -20
+          echo "exit=${PIPESTATUS[0]}"
+      - name: Discover producer entries
+        run: |
+          cd reimuks
+          echo "=== layer.json files ==="
+          for f in $(find devices/w202ds -maxdepth 4 -name layer.json | sort); do echo "--- $f"; head -c 700 "$f"; echo; done
+          echo "=== distribution.py --help ==="; python3 scripts/distribution.py --help 2>&1 | head -30
+          echo "=== overlay-build.py --help ==="; python3 scripts/overlay-build.py --help 2>&1 | head -30
+          echo "=== layers.py --help ==="; python3 scripts/layers.py --help 2>&1 | head -30
+          echo "=== layers.py plan --profile kde (head) ==="; set +e; timeout 60 python3 scripts/layers.py plan --profile kde 2>&1 | head -c 1500; echo; echo "exit=$?"
+      - name: Show build dir
+        run: ls -la reimuks/build 2>/dev/null || true
