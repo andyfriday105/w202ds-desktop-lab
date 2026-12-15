@@ -1,0 +1,106 @@
+name: gate1-explore22-overlaybuild
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sdk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Install deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git python3 python3-pip python3-venv ca-certificates \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
+            flex bison bc libssl-dev libelf-dev device-tree-compiler kmod \
+            rsync cpio gzip xz-utils zstd meson ninja-build pkg-config \
+            libglib2.0-dev libglib2.0-dev-bin gettext xsltproc \
+            mmdebstrap debootstrap arch-test qemu-user-static binfmt-support \
+            openssh-client fakeroot e2fsprogs \
+            qt6-base-dev-tools
+      - name: Clone reimuks pinned + kernel submodule
+        run: |
+          git clone https://github.com/Yeamika/reimuks.git reimuks
+          cd reimuks
+          git checkout b4b2d26e27322440425821bc52db46013c30fd40
+          git submodule update --init --depth=1 devices/w202ds/kernel
+      - name: Provide Debian archive keyring for reimuks apt
+        run: |
+          sudo apt-get install -y --no-install-recommends debian-archive-keyring
+          KEYOUT=reimuks/build/tools/root/usr/share/keyrings/debian-archive-keyring.gpg
+          mkdir -p "$(dirname "$KEYOUT")"
+          cp /usr/share/keyrings/debian-archive-keyring.gpg "$KEYOUT"
+          ls -l "$KEYOUT"
+      - name: Run distribution build (debian/trixie)
+        run: |
+          cd reimuks
+          set +e
+          timeout 12000 python3 scripts/distribution.py --distribution debian/trixie 2>&1 | tail -40
+          echo "dist_exit=${PIPESTATUS[0]}"
+          ls build/distributions/debian/trixie/arm64 2>/dev/null | head
+      - name: prepare_sdk desktop
+        run: |
+          cd reimuks
+          set +e
+          timeout 12000 python3 scripts/prepare_sdk.py --name desktop --distribution debian/trixie \
+            qt6-base-dev qt6-declarative-dev qt6-tools-dev libkscreen-dev libkf6coreaddons-dev libudev-dev 2>&1 | tail -40
+          echo "sdk_exit=${PIPESTATUS[0]}"
+          ls build/distributions/debian/trixie/arm64/sdk/desktop 2>/dev/null | head
+          ls build/distributions/debian/trixie/arm64/sdk/desktop/root/usr/include 2>/dev/null | head
+      - name: write build.local.json + overlay check
+        run: |
+          cd reimuks
+          ls -l /usr/lib/qt6/libexec/moc /usr/lib/qt6/bin/moc 2>/dev/null || true
+          python3 - <<'PY'
+          import json
+          cfg = json.load(open('devices/w202ds/overlays/w202ds-hardwarepack2/build.example.json'))
+          cfg['cc']='/usr/bin/aarch64-linux-gnu-gcc'
+          cfg['desktop_sysroot']='build/distributions/debian/trixie/arm64/sdk/desktop/root'
+          from pathlib import Path
+          for _m in ('/usr/lib/qt6/libexec/moc','/usr/lib/qt6/bin/moc','/usr/bin/moc'):
+              if Path(_m).exists():
+                  cfg['moc']=_m; print('moc=',_m); break
+          _c=sorted(str(x.resolve()) for x in Path('build/distributions').rglob('libsystemd.so*'))
+          print('libsystemd candidates:',_c[:20])
+          cfg['library_dirs']=[str(Path(_c[0]).parent)] if _c else []
+          cfg['ldflags']=(['-Wl,-rpath-link,'+str(Path(_c[0]).parent)] if _c else [])
+          cfg['hardware_producers']={k:{'command_prefix':['python3','-c','pass'],'arguments':[]} for k in cfg['hardware_producers']}
+          json.dump(cfg, open('devices/w202ds/overlays/w202ds-hardwarepack2/build.local.json','w'), indent=2)
+          print(json.dumps(cfg)[:500])
+          PY
+          set +e
+          python3 scripts/overlay-build.py --board w202ds --profile kde --check 2>&1 | tail -60
+          echo "check_exit=${PIPESTATUS[0]}"
+      - name: Relax -Werror for newer GCC (userspace Makefiles)
+        run: |
+          find reimuks/devices -name Makefile -print0 | xargs -0 --no-run-if-empty sed -i 's/-Werror/-Wno-error/g'
+          grep -rn -- '-Wno-error' reimuks/devices/w202ds/kernel/Devices/charging/userspace/Makefile || true
+      - name: Fix kde session Makefile REPO depth (reimuks cloned in subdir)
+        run: |
+          cd reimuks
+          python3 - <<'PY2'
+          p='devices/w202ds/overlays/w202ds-kde-hardwareuipack/src/kde/session/Makefile'
+          s=open(p).read()
+          old='$(abspath ../../../../../../../../)'
+          new='$(abspath ../../../../../../../)'
+          print('found old:', old in s)
+          open(p,'w').write(s.replace(old,new))
+          PY2
+          grep -n '^REPO' devices/w202ds/overlays/w202ds-kde-hardwareuipack/src/kde/session/Makefile
+      - name: TEMP skip audio for public lab (private vendor fw unavailable)
+        run: |
+          printf 'all:\ninstall:\n\t@true\n' > reimuks/devices/w202ds/kernel/Devices/audio/userspace/Makefile
+          cat reimuks/devices/w202ds/kernel/Devices/audio/userspace/Makefile
+      - name: Actual overlay build (no --check)
+        run: |
+          cd reimuks
+          set +e
+          ls build/distributions/debian/trixie/arm64/rootfs/server/rootfs/usr/lib/aarch64-linux-gnu/libsystemd* 2>/dev/null | head
+          timeout 12000 python3 scripts/overlay-build.py --board w202ds --profile kde 2>&1 | tail -80
+          echo "overlay_build_exit=${PIPESTATUS[0]}"
+          echo "=== find package receipts ==="
+          find build -maxdepth 6 -name package.json | sort | tail -30
+          echo "=== dirs ==="
+          ls build/boards/w202ds 2>/dev/null | head
