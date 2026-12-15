@@ -1,0 +1,31 @@
+name: gate1-explore3
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  explore3:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Install cross toolchain deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git python3 python3-pip python3-venv ca-certificates \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
+            flex bison bc libssl-dev libelf-dev device-tree-compiler kmod \
+            rsync cpio gzip xz-utils zstd meson ninja-build pkg-config \
+            libglib2.0-dev libglib2.0-dev-bin gettext xsltproc
+      - name: Clone reimuks pinned + kernel submodule
+        run: |
+          git clone https://github.com/Yeamika/reimuks.git reimuks
+          cd reimuks
+          git checkout b4b2d26e27322440425821bc52db46013c30fd40
+          git submodule update --init --depth=1 devices/w202ds/kernel
+      - name: overlay-build --check (with toolchain)
+        run: |
+          cd reimuks
+          set +e
+          python3 scripts/overlay-build.py --board w202ds --profile kde --check 2>&1 | head -150
+          echo "exit=${PIPESTATUS[0]}"
