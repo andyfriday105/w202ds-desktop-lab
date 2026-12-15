@@ -14,7 +14,7 @@ jobs:
           cd reimuks
           git checkout b4b2d26e27322440425821bc52db46013c30fd40
           git submodule update --init --depth=1 devices/w202ds/kernel
-      - name: Baseline --plan (expect fail: missing layer receipts)
+      - name: Baseline --plan (expect fail - missing layer receipts)
         run: |
           cd reimuks
           set +e
