@@ -1,0 +1,57 @@
+name: gate1-explore36-kernel
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git python3 python3-pip python3-venv \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
+            flex bison bc libssl-dev libelf-dev device-tree-compiler kmod \
+            ca-certificates rsync cpio gzip xz-utils zstd
+      - name: Clone reimuks (kernel sources) pinned
+        run: |
+          git clone https://github.com/Yeamika/reimuks.git reimuks
+          git -C reimuks checkout b4b2d26e27322440425821bc52db46013c30fd40
+          cd reimuks
+          git submodule update --init --depth=1 devices/w202ds/kernel
+          git -C devices/w202ds/kernel submodule update --init --depth=1 \
+            kernel Devices/drm/source/baseline/common Devices/drm/source/pj4edk-boot-display/common || true
+      - name: Build desktop kernel + runtime (reimuks)
+        working-directory: reimuks
+        run: |
+          set +e
+          timeout 13000 python3 reimuks.py --board w202ds --target kernel --kernel-profile desktop --jobs "$(nproc)" 2>&1 | tail -60
+          echo "kernel_build_exit=${PIPESTATUS[0]}"
+          ls -la devices/w202ds/kernel/output/runtime-desktop 2>/dev/null | head -40
+          ls -la devices/w202ds/kernel/output/kernel-desktop 2>/dev/null | head -40
+      - name: Build device tree DTB
+        working-directory: reimuks
+        run: |
+          RT=devices/w202ds/kernel/output/runtime-desktop
+          SRC=devices/w202ds/kernel/devicetree/w202ds-server.dts
+          if [ -f "$SRC" ]; then dtc -I dts -O dtb -o "$RT/w202ds-server.dtb" "$SRC"; else find devices/w202ds/kernel -name '*.dtb' | head -1; fi
+          ls -lh "$RT/w202ds-server.dtb" || true
+      - name: Show kernel identity
+        working-directory: reimuks
+        run: |
+          cat devices/w202ds/kernel/output/runtime-desktop/identity.json || true
+          ls -lh devices/w202ds/kernel/output/runtime-desktop/Image 2>/dev/null || true
+          cat build/boards/w202ds/kernel/manifest.json 2>/dev/null | head -40 || true
