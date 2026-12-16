@@ -1,0 +1,49 @@
+name: gate1-explore39-head-plan
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  headplan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Clone reimuks HEAD
+        run: |
+          git clone --depth 1 https://github.com/Yeamika/reimuks.git reimuks
+          cd reimuks
+          git log -1 --format='HEAD %H %ci %s'
+      - name: Prepare placeholder receipts + recipe copy + plan (HEAD)
+        run: |
+          cd reimuks
+          python3 - <<'PY'
+          import json, hashlib
+          from pathlib import Path
+          tgt=Path('devices/w202ds/targets/debian-kde-remote.json')
+          d=json.loads(tgt.read_text()); d.pop('user_overlays', None)
+          (tgt.parent/'debian-kde-remote-nouser.json').write_text(json.dumps(d))
+          layers=json.loads(Path('devices/w202ds/targets/debian-kde.json').read_text())['layers']
+          print('HEAD layers:', json.dumps(layers)[:1200])
+          ids={'kernel/w202ds':'kernel','distro/debian/trixie/arm64':'distribution',
+               'overlays/w202ds/arm64/hardwarepack2':'hardwarepack2',
+               'de/debian/trixie/arm64/kde':'kde-ui',
+               'overlays/w202ds/arm64/kde-ui':'desktop-kde'}
+          root=Path('build/packages')
+          for e in layers:
+              if isinstance(e,str):
+                  ref=e.rsplit('/package.json',1)[0]; i=ids.get(ref,'layer'+str(len(ids))); req=[]
+              else:
+                  ref=e['receipt'].rsplit('/package.json',1)[0]; i=e['id']; req=e.get('requires',[])
+              dd=root/ref; dd.mkdir(parents=True,exist_ok=True)
+              (dd/'layer.bin').write_bytes(b'placeholder')
+              rec={'schema':1,'id':i,'architecture':'arm64','files':{'layer.bin':hashlib.sha256(b'placeholder').hexdigest()}}
+              if req: rec['requires']=req
+              (dd/'package.json').write_text(json.dumps(rec))
+          ds=(d.get('rootfs') or {}).get('device_state')
+          if ds:
+              p=Path('build/boards/w202ds')/ds; p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(b'')
+              print('device_state placeholder', p)
+          PY
+          set +e
+          timeout 300 python3 reimuks.py --compose-config devices/w202ds/targets/debian-kde-remote-nouser.json --plan 2>&1 | head -200
+          echo "head_plan_exit=${PIPESTATUS[0]}"
