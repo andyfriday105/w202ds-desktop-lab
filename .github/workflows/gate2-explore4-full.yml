@@ -1,0 +1,259 @@
+name: gate2-explore4-full
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sdk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Install deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git python3 python3-pip python3-venv ca-certificates \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
+            flex bison bc libssl-dev libelf-dev device-tree-compiler kmod \
+            rsync cpio gzip xz-utils zstd meson ninja-build pkg-config \
+            libglib2.0-dev libglib2.0-dev-bin gettext xsltproc \
+            mmdebstrap debootstrap arch-test qemu-user-static binfmt-support \
+            openssh-client fakeroot e2fsprogs \
+            qt6-base-dev-tools
+      - name: Clone reimuks HEAD + kernel submodules
+        run: |
+          git clone https://github.com/Yeamika/reimuks.git reimuks
+          cd reimuks
+          git log -1 --format='HEAD %H %ci %s'
+          git submodule update --init --depth=1 devices/w202ds/kernel
+          git -C devices/w202ds/kernel submodule update --init --depth=1 kernel Devices/drm/source/baseline/common Devices/drm/source/pj4edk-boot-display/common || true
+      - name: Provide Debian archive keyring for reimuks apt
+        run: |
+          sudo apt-get install -y --no-install-recommends debian-archive-keyring
+          KEYOUT=reimuks/build/tools/root/usr/share/keyrings/debian-archive-keyring.gpg
+          mkdir -p "$(dirname "$KEYOUT")"
+          cp /usr/share/keyrings/debian-archive-keyring.gpg "$KEYOUT"
+          ls -l "$KEYOUT"
+      - name: Run distribution build (debian/trixie)
+        run: |
+          cd reimuks
+          set +e
+          timeout 12000 python3 scripts/distribution.py --distribution debian/trixie 2>&1 | tail -40
+          echo "dist_exit=${PIPESTATUS[0]}"
+          ls build/distributions/debian/trixie/arm64 2>/dev/null | head
+      - name: prepare_sdk desktop
+        run: |
+          cd reimuks
+          set +e
+          timeout 12000 python3 scripts/prepare_sdk.py --name desktop --distribution debian/trixie \
+            qt6-base-dev qt6-declarative-dev qt6-tools-dev libkscreen-dev libkf6coreaddons-dev libudev-dev libkf6svg-dev libkf6config-dev libksysguard-dev libsystemd-dev 2>&1 | tail -40
+          echo "sdk_exit=${PIPESTATUS[0]}"
+          ls build/distributions/debian/trixie/arm64/sdk/desktop 2>/dev/null | head
+          ls build/distributions/debian/trixie/arm64/sdk/desktop/root/usr/include 2>/dev/null | head
+      - name: write build.local.json + overlay check
+        run: |
+          cd reimuks
+          ls -l /usr/lib/qt6/libexec/moc /usr/lib/qt6/bin/moc 2>/dev/null || true
+          python3 - <<'PY'
+          import json
+          cfg = json.load(open('devices/w202ds/overlays/w202ds-hardwarepack2/build.example.json'))
+          cfg['cc']='/usr/bin/aarch64-linux-gnu-gcc'
+          cfg['desktop_sysroot']='build/distributions/debian/trixie/arm64/sdk/desktop/root'
+          from pathlib import Path
+          for _m in ('/usr/lib/qt6/libexec/moc','/usr/lib/qt6/bin/moc','/usr/bin/moc'):
+              if Path(_m).exists():
+                  cfg['moc']=_m; print('moc=',_m); break
+          _c=sorted(str(x.resolve()) for x in Path('build/distributions').rglob('libsystemd.so*'))
+          print('libsystemd candidates:',_c[:20])
+          cfg['library_dirs']=[str(Path(_c[0]).parent)] if _c else []
+          cfg['ldflags']=(['-Wl,-rpath-link,'+str(Path(_c[0]).parent)] if _c else [])
+          cfg['hardware_producers']={k:{'command_prefix':['python3','-c','pass'],'arguments':[]} for k in cfg['hardware_producers']}
+          json.dump(cfg, open('devices/w202ds/overlays/w202ds-hardwarepack2/build.local.json','w'), indent=2)
+          print(json.dumps(cfg)[:500])
+          PY
+          set +e
+          python3 scripts/overlay-build.py --board w202ds --profile kde --check 2>&1 | tail -60
+          echo "check_exit=${PIPESTATUS[0]}"
+      - name: Relax -Werror for newer GCC (userspace Makefiles)
+        run: |
+          find reimuks/devices -name Makefile -print0 | xargs -0 --no-run-if-empty sed -i 's/-Werror/-Wno-error/g'
+          grep -rn -- '-Wno-error' reimuks/devices/w202ds/kernel/Devices/charging/userspace/Makefile || true
+      - name: Fix kde session Makefile REPO depth (reimuks cloned in subdir)
+        run: |
+          cd reimuks
+          python3 - <<'PY2'
+          p='devices/w202ds/overlays/w202ds-kde-hardwareuipack/src/kde/session/Makefile'
+          s=open(p).read()
+          old='$(abspath ../../../../../../../../)'
+          new='$(abspath ../../../../../../../)'
+          print('found old:', old in s)
+          open(p,'w').write(s.replace(old,new))
+          PY2
+          grep -n '^REPO' devices/w202ds/overlays/w202ds-kde-hardwareuipack/src/kde/session/Makefile
+      - name: TEMP skip audio for public lab (private vendor fw unavailable)
+        run: |
+          printf 'all:\ninstall:\n\t@true\n' > reimuks/devices/w202ds/kernel/Devices/audio/userspace/Makefile
+          cat reimuks/devices/w202ds/kernel/Devices/audio/userspace/Makefile
+      - name: Actual overlay build (no --check)
+        run: |
+          cd reimuks
+          set +e
+          ls build/distributions/debian/trixie/arm64/rootfs/server/rootfs/usr/lib/aarch64-linux-gnu/libsystemd* 2>/dev/null | head
+          timeout 12000 python3 scripts/overlay-build.py --board w202ds --profile kde 2>&1 | tail -80
+          echo "overlay_build_exit=${PIPESTATUS[0]}"
+          echo "=== find package receipts ==="
+          find build -maxdepth 6 -name package.json | sort | tail -30
+          echo "=== dirs ==="
+          ls build/boards/w202ds 2>/dev/null | head
+      - name: TEMP drop audio component for public lab (no private audio fw)
+        run: |
+          cd reimuks
+          python3 - <<'PY2'
+          import json
+          p='devices/w202ds/overlays/w202ds-hardwarepack2/layer.json'
+          d=json.load(open(p))
+          drop={'audio','gpu','vpu','vpu-vaapi','modem'}
+          for k,v in d.get('policies',{}).items():
+              if isinstance(v,dict) and 'components' in v:
+                  v['components']=[c for c in v['components'] if c not in drop]; print('dropped',k,len(drop))
+          json.dump(d,open(p,'w'),indent=2)
+          PY2
+      - name: TEMP clear kde preparer_inputs for public lab
+        run: |
+          cd reimuks
+          python3 - <<'PY3'
+          import json
+          p='config/boards/w202ds/packages.json'
+          d=json.load(open(p)); d['profiles']['kde']['preparer_inputs']=[]; json.dump(d,open(p,'w'),indent=2); print('cleared preparer_inputs')
+          PY3
+      - name: Try layers.py pack --profile kde
+        run: |
+          cd reimuks
+          set +e
+          timeout 12000 python3 scripts/layers.py pack --board w202ds --profile kde --context build/distributions/debian/trixie/arm64/rootfs/server/rootfs 2>&1 | tail -60
+          echo "pack_exit=${PIPESTATUS[0]}"
+          echo "=== json under build ==="
+          find build -maxdepth 5 -name '*.json' | tail -40
+          echo "=== look for package.json receipts ==="
+          find build -maxdepth 6 -name package.json | tail -20
+      - name: Publish placeholder layer receipts + run --plan
+        run: |
+          cd reimuks
+          python3 - <<'PY4'
+          import json, hashlib
+          from pathlib import Path
+          root = Path('build/packages')
+          layers = {
+            'kernel/w202ds': dict(id='kernel', board='w202ds'),
+            'distro/debian/trixie/arm64': dict(id='distribution'),
+            'overlays/w202ds/arm64/hardwarepack2': dict(id='hardwarepack2'),
+            'de/debian/trixie/arm64/kde': dict(id='kde-ui'),
+            'overlays/w202ds/arm64/kde-ui': dict(id='desktop-kde'),
+            'adapters/w202ds/debian/trixie/arm64/kde-network': dict(id='debian-kde-adapter', requires=['kernel','distribution','hardwarepack2','desktop-kde','kde-ui']),
+          }
+          for where, meta in layers.items():
+              d = root/where; d.mkdir(parents=True, exist_ok=True)
+              f = d/'layer.bin'
+              f.write_bytes(('gate1 placeholder layer '+where).encode())
+              sha = hashlib.sha256(f.read_bytes()).hexdigest()
+              rec = dict(schema=1, id=meta['id'], architecture='arm64', files={'layer.bin': sha})
+              if meta.get('requires'): rec['requires']=meta['requires']
+              if meta.get('board'): rec['board'] = meta['board']
+              (d/'package.json').write_text(json.dumps(rec, indent=2)+'\n')
+              print('wrote', d/'package.json')
+          PY4
+          set +e
+          timeout 300 python3 reimuks.py --board w202ds --preset debian-kde-remote --target rootfs --plan 2>&1 | head -200
+          echo "plan_exit=${PIPESTATUS[0]}"
+      - name: --plan with private user_overlays removed (public lab)
+        run: |
+          cd reimuks
+          mkdir -p build/boards/w202ds/private build/device-inputs/w202ds
+          : > build/boards/w202ds/private/modem-device-complete.tar.gz
+          : > build/device-inputs/w202ds/modem-device-complete.tar.gz
+          python3 - <<'PY5'
+          import json
+          p='devices/w202ds/targets/debian-kde-remote.json'
+          d=json.load(open(p)); d.pop('user_overlays',None)
+          open('devices/w202ds/targets/debian-kde-remote-nouser.json','w').write(json.dumps(d))
+          print('prepared recipe copy')
+          PY5
+          set +e
+          timeout 300 python3 reimuks.py --compose-config devices/w202ds/targets/debian-kde-remote-nouser.json --plan 2>&1 | head -200
+          echo "plan_exit2=${PIPESTATUS[0]}"
+      - name: Inspect board-kde.json + artifact files
+        run: |
+          cd reimuks
+          python3 - <<'PY6'
+          import json, os
+          p='build/boards/w202ds/artifacts/layers/board-kde.json'
+          j=json.load(open(p))
+          print('TOPKEYS', list(j.keys()))
+          for k in ('packages','desktop_packages'):
+              print('== %s: %d' % (k, len(j.get(k,[]))))
+              for e in j.get(k,[]):
+                  print(' ', e.get('package'), '|', e.get('kind'), '|', e.get('file'), '|', str(e.get('sha256'))[:16], '|', e.get('depends', [])[:3])
+          print('FILES', sorted(os.listdir(os.path.dirname(p)))[:80])
+          print('DSKBUILD', sorted(os.listdir('build/boards/w202ds/desktop-kde')) if os.path.exists('build/boards/w202ds/desktop-kde') else 'none')
+          PY6
+      - name: Publish real receipts from built artifacts + rerun --plan
+        run: |
+          cd reimuks
+          python3 - <<'PY7'
+          import json, hashlib, shutil, tarfile, os
+          from pathlib import Path
+          root=Path('build/packages')
+          def put(where, files):
+              d=root/where; d.mkdir(parents=True, exist_ok=True)
+              recpath=d/'package.json'
+              rec=json.loads(recpath.read_text()) if recpath.exists() else {}
+              for name, path in files.items():
+                  dest=d/name
+                  if dest.exists() or dest.is_symlink(): dest.unlink()
+                  shutil.copy2(path, dest) if path.stat().st_size < 50_000_000 else os.link(path.resolve(), dest)
+              rec['files']={n: hashlib.sha256((d/n).read_bytes()).hexdigest() for n in files}
+              recpath.write_text(json.dumps(rec, indent=2)+'\n')
+              print('real', where, list(files), rec['files'])
+          # de-kde from pack_de output
+          de=Path('build/distributions/debian/trixie/arm64/de/kde/layers')
+          dfiles={p.name:p for p in de.glob('reimuks-de-*.deb')}
+          print('de files:', [str(p) for p in dfiles.values()])
+          if dfiles: put('de/debian/trixie/arm64/kde', dfiles)
+          # hardwarepack2 from board layers
+          bl=Path('build/boards/w202ds/artifacts/layers')
+          bfiles={p.name:p for p in bl.glob('reimuks-w202ds-*.deb')}
+          print('board files:', [str(p) for p in bfiles.values()])
+          if bfiles: put('overlays/w202ds/arm64/hardwarepack2', bfiles)
+          # desktop-kde: tar the desktop-kde build dir
+          dk=Path('build/boards/w202ds/desktop-kde')
+          if dk.is_dir():
+              td=root/'overlays/w202ds/arm64/kde-ui'; td.mkdir(parents=True, exist_ok=True)
+              arc=td/'desktop-kde.tar.gz'
+              with tarfile.open(arc,'w:gz') as tf: tf.add(dk, arcname='desktop-kde')
+              rec=json.loads((td/'package.json').read_text())
+              rec['files']={'desktop-kde.tar.gz': hashlib.sha256(arc.read_bytes()).hexdigest()}
+              (td/'package.json').write_text(json.dumps(rec, indent=2)+'\n'); print('real desktop-kde tar', arc.stat().st_size)
+          # distribution from distribution artifact
+          dd=Path('build/distributions/debian/trixie/arm64/artifacts')
+          print('dist artifacts:', [str(p) for p in dd.glob('*')][:20])
+          tars=list(dd.glob('*rootfs*.tar.gz'))+list(dd.glob('*.tar.gz'))
+          if tars:
+              td=root/'distro/debian/trixie/arm64'; dest=td/tars[0].name
+              if dest.exists() or dest.is_symlink(): dest.unlink()
+              os.link(tars[0].resolve(), dest)
+              rec=json.loads((td/'package.json').read_text()); rec['files']={tars[0].name: hashlib.sha256(dest.read_bytes()).hexdigest()}
+              (td/'package.json').write_text(json.dumps(rec, indent=2)+'\n'); print('real distribution', tars[0].name)
+          PY7
+          set +e
+          timeout 300 python3 reimuks.py --compose-config devices/w202ds/targets/debian-kde-remote-nouser.json --plan 2>&1 | head -60
+          echo "plan_exit3=${PIPESTATUS[0]}"
+      - name: gate2 kernel build (HEAD)
+        working-directory: reimuks
+        run: |
+          git -C devices/w202ds/kernel checkout -- .
+          git -C devices/w202ds/kernel status --short | head -20
+          set +e
+          timeout 13000 python3 reimuks.py --board w202ds --target kernel --kernel-profile desktop --jobs "$(nproc)" 2>&1 | tail -40
+          echo "kernel_build_exit=${PIPESTATUS[0]}"
+          ls -la devices/w202ds/kernel/output/runtime-desktop 2>/dev/null | head -30
+          cat devices/w202ds/kernel/output/runtime-desktop/identity.json 2>/dev/null | head -20
