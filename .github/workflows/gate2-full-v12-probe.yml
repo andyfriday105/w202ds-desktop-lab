@@ -475,6 +475,16 @@ jobs:
           (adir/'package.json').write_text(json.dumps(rec, indent=2)+'\n'); print('adapter', rec['files'])
           PY8
           echo "prep_exit=$?"
+      - name: Probe adapter inputs
+        working-directory: reimuks
+        run: |
+          echo ==kernel==; ls -la build/packages/kernel/w202ds 2>/dev/null | head -30
+          echo ==kernelruntime==; find build -iname '*kernel-runtime*' | head -30
+          echo ==adapters==; find build/packages/adapters -maxdepth 8 -type f 2>/dev/null | head -40
+          echo ==kde==; ls -la build/packages/adapters/w202ds/debian/trixie/arm64/kde 2>/dev/null | head
+          echo ==dekde==; ls -la build/packages/de/debian/trixie/arm64/kde 2>/dev/null | head -20
+          echo ==cache_plasma==; ls build/distributions/debian/trixie/arm64/cache/apt-de-kde/archives 2>/dev/null | grep -iE 'plasma-nm|nftables' | head -20
+          echo ==adapter_receipt==; cat build/packages/adapters/w202ds/debian/trixie/arm64/kde-network/package.json | head -80
       - name: TEMP schema2 contract + dummy device tar (public lab)
         working-directory: reimuks
         run: |
