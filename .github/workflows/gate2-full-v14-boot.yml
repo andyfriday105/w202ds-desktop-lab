@@ -10,7 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: likesunday-chen/w202ds-cloud-build
+          repository: andyfriday105/w202ds-cloud-build
           token: ${{ secrets.GH_PAT_PRIVATE }}
       - name: Free disk space
         run: |
@@ -45,9 +45,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_PAT_PRIVATE }}
         run: |
           mkdir -p /tmp/ars-tgz /tmp/ars
-          AID=$(gh api repos/likesunday-chen/w202ds-cloud-build/releases/480266139/assets --jq '.[] | select(.name=="android-runtime-state.tgz") | .id')
+          AID=$(gh api repos/andyfriday105/w202ds-cloud-build/releases/480266139/assets --jq '.[] | select(.name=="android-runtime-state.tgz") | .id')
           echo "asset id=$AID"
-          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "https://api.github.com/repos/likesunday-chen/w202ds-cloud-build/releases/assets/$AID" -o /tmp/ars-tgz/android-runtime-state.tgz
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "https://api.github.com/repos/andyfriday105/w202ds-cloud-build/releases/assets/$AID" -o /tmp/ars-tgz/android-runtime-state.tgz
           tar xzf /tmp/ars-tgz/android-runtime-state.tgz -C /tmp/ars
           python3 - <<'PYDS'
           import json, tarfile, io, hashlib, urllib.request
@@ -609,8 +609,8 @@ jobs:
           cp /tmp/gate2-rootfs.sha256 /tmp/gate2-rootfs-split/SHA256SUMS
           ls -lh /tmp/gate2-rootfs-split
           cd /tmp/gate2-rootfs-split
-          gh release view gate2-rootfs-v14 --repo likesunday-chen/w202ds-cloud-build >/dev/null 2>&1 || gh release create gate2-rootfs-v14 --repo likesunday-chen/w202ds-cloud-build --title "gate2 rootfs v10 real" --notes "gate2 full rootfs (real) from run 50416813727 + v11"
-          gh release upload gate2-rootfs-v14 --repo likesunday-chen/w202ds-cloud-build ./* --clobber
+          gh release view gate2-rootfs-v14 --repo andyfriday105/w202ds-cloud-build >/dev/null 2>&1 || gh release create gate2-rootfs-v14 --repo andyfriday105/w202ds-cloud-build --title "gate2 rootfs v10 real" --notes "gate2 full rootfs (real) from run 50416813727 + v11"
+          gh release upload gate2-rootfs-v14 --repo andyfriday105/w202ds-cloud-build ./* --clobber
 
       - name: Upload gate2 boot artifacts to release
         working-directory: reimuks
@@ -625,5 +625,5 @@ jobs:
           cd /tmp/gate2-boot-export
           ls -lh
           sha256sum gate2-boot-v14.tar.gz > SHA256SUMS.boot
-          gh release view gate2-boot-v14 --repo likesunday-chen/w202ds-cloud-build >/dev/null 2>&1 || gh release create gate2-boot-v14 --repo likesunday-chen/w202ds-cloud-build --title "gate2 boot v14 (uboot/UEFI FD, esp, initramfs)" --notes "from gate2-full-v14 run"
-          gh release upload gate2-boot-v14 --repo likesunday-chen/w202ds-cloud-build ./* --clobber
+          gh release view gate2-boot-v14 --repo andyfriday105/w202ds-cloud-build >/dev/null 2>&1 || gh release create gate2-boot-v14 --repo andyfriday105/w202ds-cloud-build --title "gate2 boot v14 (uboot/UEFI FD, esp, initramfs)" --notes "from gate2-full-v14 run"
+          gh release upload gate2-boot-v14 --repo andyfriday105/w202ds-cloud-build ./* --clobber
