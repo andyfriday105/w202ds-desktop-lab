@@ -1,0 +1,189 @@
+# Pull gate2 release artifacts from the private build repo and upload them to Google Drive.
+#
+# Required repository secrets (Actions):
+#   GH_PAT_PRIVATE        PAT with read access to andyfriday105/w202ds-cloud-build releases
+#   GDRIVE_CLIENT_ID      Google OAuth client id
+#   GDRIVE_CLIENT_SECRET  Google OAuth client secret
+#   GDRIVE_REFRESH_TOKEN  Google OAuth refresh token (scope: drive)
+#   GDRIVE_FOLDER_ID      optional base folder id; empty -> My Drive/w202ds-builds/
+name: upload-gate2-drive
+
+on:
+  workflow_dispatch:
+    inputs:
+      boot_tag:
+        description: "Private release tag for the boot bundle"
+        required: true
+        default: "gate2-boot-v17"
+      rootfs_tag:
+        description: "Private release tag for the rootfs bundle"
+        required: true
+        default: "gate2-rootfs-v17"
+      subdir:
+        description: "Target subdirectory under GDRIVE_FOLDER_ID"
+        required: true
+        default: "w202ds-gate2-v17"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upload-gate2-drive-${{ inputs.boot_tag }}-${{ inputs.rootfs_tag }}
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      SRC_REPO: andyfriday105/w202ds-cloud-build
+    steps:
+      - name: Download release assets from private repo
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT_PRIVATE }}
+          BOOT_TAG: ${{ inputs.boot_tag }}
+          ROOTFS_TAG: ${{ inputs.rootfs_tag }}
+        run: |
+          set -euo pipefail
+          rm -rf dl stage
+          mkdir -p dl/boot dl/rootfs stage
+          echo "Downloading ${SRC_REPO} ${BOOT_TAG} ..."
+          gh release download "$BOOT_TAG" --repo "$SRC_REPO" --dir dl/boot --clobber
+          echo "Downloading ${SRC_REPO} ${ROOTFS_TAG} ..."
+          gh release download "$ROOTFS_TAG" --repo "$SRC_REPO" --dir dl/rootfs --clobber
+          echo "=== downloaded ==="
+          find dl -type f -printf '%s\t%p\n' | sort -k2
+
+      - name: Verify checksums and assemble rootfs
+        run: |
+          set -euo pipefail
+          # ---- boot bundle ----
+          cd dl/boot
+          sha256sum -c SHA256SUMS.boot
+          BOOT_NAME=$(awk 'NR==1{print $2}' SHA256SUMS.boot)
+          cp "$BOOT_NAME" ../../stage/
+          cp SHA256SUMS.boot ../../stage/
+
+          # ---- rootfs bundle: verify parts, then concatenate into one tar.gz ----
+          cd ../rootfs
+          sha256sum -c SHA256SUMS.parts
+          mapfile -t PARTS < <(ls -1 *.part* | sort -V)
+          [ "${#PARTS[@]}" -gt 0 ] || { echo "::error::no rootfs parts found"; exit 1; }
+          ROOTFS_NAME=$(awk 'NR==1{print $2}' SHA256SUMS)
+          cat "${PARTS[@]}" > "../../stage/${ROOTFS_NAME}"
+          EXPECTED=$(awk 'NR==1{print $1}' SHA256SUMS)
+          ACTUAL=$(sha256sum "../../stage/${ROOTFS_NAME}" | awk '{print $1}')
+          echo "assembled rootfs: ${ROOTFS_NAME} expected=${EXPECTED} actual=${ACTUAL}"
+          if [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "::error::assembled rootfs sha256 mismatch"
+            exit 1
+          fi
+          cp SHA256SUMS ../../stage/SHA256SUMS.rootfs
+          cp SHA256SUMS.parts ../../stage/
+
+          cd ../..
+          echo "=== stage files ==="
+          ls -lh stage
+          ( cd stage && sha256sum -c SHA256SUMS.boot )
+          ( cd stage && sha256sum -c SHA256SUMS.rootfs )
+          rm -rf dl
+
+      - name: Install rclone and jq
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rclone jq
+          rclone version | head -1
+          jq --version
+
+      - name: Configure rclone (Google Drive OAuth)
+        env:
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+        run: |
+          set -euo pipefail
+          strip() { printf '%s' "${1:-}" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
+          CID="$(strip "${GDRIVE_CLIENT_ID:-}")"
+          CSEC="$(strip "${GDRIVE_CLIENT_SECRET:-}")"
+          RT="$(strip "${GDRIVE_REFRESH_TOKEN:-}")"
+          if [ -z "$CID" ] || [ -z "$CSEC" ] || [ -z "$RT" ]; then
+            echo "::error::GDRIVE_CLIENT_ID / GDRIVE_CLIENT_SECRET / GDRIVE_REFRESH_TOKEN must be set"
+            exit 1
+          fi
+          echo "client_id len=${#CID} client_secret len=${#CSEC} refresh_token len=${#RT}"
+          TOKEN_JSON=$(jq -cn --arg rt "$RT" '{access_token:"invalid",token_type:"Bearer",refresh_token:$rt,expiry:"2020-01-01T00:00:00Z"}')
+          {
+            echo "RCLONE_CONFIG_GDRIVE_TYPE=drive"
+            echo "RCLONE_CONFIG_GDRIVE_CLIENT_ID=$CID"
+            echo "RCLONE_CONFIG_GDRIVE_CLIENT_SECRET=$CSEC"
+            echo "RCLONE_CONFIG_GDRIVE_SCOPE=drive"
+            echo "RCLONE_CONFIG_GDRIVE_TOKEN=$TOKEN_JSON"
+          } >> "$GITHUB_ENV"
+          export RCLONE_CONFIG_GDRIVE_TYPE=drive
+          export RCLONE_CONFIG_GDRIVE_CLIENT_ID="$CID"
+          export RCLONE_CONFIG_GDRIVE_CLIENT_SECRET="$CSEC"
+          export RCLONE_CONFIG_GDRIVE_SCOPE=drive
+          export RCLONE_CONFIG_GDRIVE_TOKEN="$TOKEN_JSON"
+          if rclone lsd gdrive: >/dev/null 2>rclone_err.txt; then
+            echo "rclone authentication OK"
+          else
+            echo "::error::rclone authentication failed"
+            cat rclone_err.txt || true
+            echo "=== Google token endpoint diagnostic ==="
+            curl -s -X POST https://oauth2.googleapis.com/token \
+              -d "client_id=$CID" \
+              -d "client_secret=$CSEC" \
+              -d "refresh_token=$RT" \
+              -d "grant_type=refresh_token" || true
+            echo
+            exit 1
+          fi
+
+      - name: Upload to Google Drive
+        env:
+          BASE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+          SUBDIR: ${{ inputs.subdir }}
+        run: |
+          set -euo pipefail
+          BASE_FOLDER_ID="$(printf '%s' "${BASE_FOLDER_ID:-}" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          SUBDIR="$(printf '%s' "$SUBDIR" | tr -d '\r\n' | sed -e 's#^/+##' -e 's#/+$##')"
+          if [ -n "$BASE_FOLDER_ID" ]; then
+            TARGET="gdrive:${BASE_FOLDER_ID}/${SUBDIR}"
+          else
+            TARGET="gdrive:w202ds-builds/${SUBDIR}"
+          fi
+          echo "Upload target: ${TARGET}"
+          rclone copy stage "$TARGET" \
+            --drive-chunk-size 64M \
+            --transfers 2 \
+            --checkers 4 \
+            --stats 30s --stats-one-line -v
+          echo "=== remote listing ==="
+          rclone ls "$TARGET" | head -100
+          rclone lsjson "$TARGET" --files-only > remote-files.json
+          echo "=== size verification ==="
+          for f in stage/*; do
+            b=$(basename "$f")
+            lsize=$(stat -c%s "$f")
+            rsize=$(jq -r --arg n "$b" '.[] | select(.Name==$n) | .Size' remote-files.json | head -1)
+            echo "$b local=$lsize remote=${rsize:-<missing>}"
+            if [ "${rsize:-}" != "$lsize" ]; then
+              echo "::error::upload size mismatch for $b local=$lsize remote=${rsize:-<missing>}"
+              exit 1
+            fi
+          done
+          echo "UPLOAD VERIFIED: $(ls -1 stage | wc -l) files match remote sizes"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Google Drive upload (gate2)"
+            echo ""
+            echo "- source repo: ${SRC_REPO}"
+            echo "- boot tag: ${{ inputs.boot_tag }}"
+            echo "- rootfs tag: ${{ inputs.rootfs_tag }}"
+            echo "- target subdir: ${{ inputs.subdir }}"
+            echo "- workflow run: ${{ github.run_id }}"
+          } >> "$GITHUB_STEP_SUMMARY" || true
