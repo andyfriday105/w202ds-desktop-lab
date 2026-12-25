@@ -560,6 +560,14 @@ jobs:
           [ -d "$ARM64INC" ] || ARM64INC=/usr/aarch64-linux-gnu/include
           export CPATH="$ARM64INC${CPATH:+:$CPATH}"
           export C_INCLUDE_PATH="$ARM64INC${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}"
+          echo "== cleaning boot submodule trees for pj4edk2 clean-check (upstream.py requires pocketjs/edk2-libc pristine incl. untracked) =="
+          PJ=devices/w202ds/boot/components/pj4edk2
+          git -C "$PJ" checkout -- .
+          for sub in vendor/pocketjs vendor/edk2-libc; do if [ -d "$PJ/$sub" ]; then git -C "$PJ/$sub" checkout -- .; git -C "$PJ/$sub" clean -fdx; echo "-- $sub status after clean:"; git -C "$PJ/$sub" status --porcelain --untracked-files=all | head -20; fi; done
+          EDK=devices/w202ds/boot/components/edk2-ums9620/edk2
+          for b in BaseTools/Source/C/BrotliCompress/brotli MdeModulePkg/Library/BrotliCustomDecompressLib/brotli; do if [ -e "$EDK/$b/.git" ]; then git -C "$EDK/$b" checkout -- .; git -C "$EDK/$b" clean -fdx; echo "-- brotli $b status after clean:"; git -C "$EDK/$b" status --porcelain --untracked-files=all | head -20; fi; done
+          git -C devices/w202ds/boot checkout -- .
+          echo "uboot-mod.bin (untracked input, must survive):"; ls -lh devices/w202ds/boot/lk/firmware/uboot-mod.bin
           set +e
           timeout 1200 python3 -u reimuks.py --board w202ds --target uefi --jobs "$(nproc)" 2>&1 | tee /tmp/gate2-logs/boot-uefi.log
           ec=${PIPESTATUS[0]}
