@@ -440,15 +440,25 @@ jobs:
               lp=hw_stage/lname; lp.parent.mkdir(parents=True, exist_ok=True)
               if lp.is_symlink() or lp.exists(): lp.unlink()
               lp.symlink_to(target)
-          hw_tar=make_tar(hw_stage, '/tmp/layer-staging/hardwarepack2.tar.gz')
-          shutil.copyfile(hw_tar, hw_dir/'hardwarepack2.tar.gz')
-          finish(hw_dir, hw_rec, ['hardwarepack2.tar.gz'])
           de=Path('build/distributions/debian/trixie/arm64/de/kde/layers')
           ddebs=sorted(de.glob('reimuks-de-*.deb'))
           assert ddebs, 'no de debs from pack_de'
           print('de debs:', [str(p) for p in ddebs])
           de_dir, de_rec = seed('de/debian/trixie/arm64/kde','kde-ui')
           de_stage, de_seen = extract_debs(ddebs, '/tmp/layer-staging/de')
+          # Files shipped identically by both board and de layers (e.g. /etc/environment.d/60-reimuks-qt-vulkan.conf in reimuks-de-common and board debs) must not be in the adapter deb: dpkg refuses cross-package overwrite even for identical bytes. They are already installed by the desktop installer (de-common) into the rootfs, so drop them from BOTH covered tars and the adapter (covers check stays consistent).
+          hw_snap=snapshot(hw_stage)
+          overlap=[rel for rel,val in hw_snap.items() if rel in de_seen and de_seen[rel]==val]
+          if overlap:
+              print('dropping hw/de identical overlap files from covered tars+adapter (provided by de-common in rootfs):', overlap)
+              for rel in overlap:
+                  for st in (hw_stage, de_stage):
+                      pp=st/rel
+                      if pp.is_symlink() or pp.is_file(): pp.unlink()
+              de_seen={k:v for k,v in de_seen.items() if k not in overlap}
+          hw_tar=make_tar(hw_stage, '/tmp/layer-staging/hardwarepack2.tar.gz')
+          shutil.copyfile(hw_tar, hw_dir/'hardwarepack2.tar.gz')
+          finish(hw_dir, hw_rec, ['hardwarepack2.tar.gz'])
           de_tar=make_tar(de_stage, '/tmp/layer-staging/kde.tar.gz')
           shutil.copyfile(de_tar, de_dir/'kde.tar.gz')
           finish(de_dir, de_rec, ['kde.tar.gz'])
