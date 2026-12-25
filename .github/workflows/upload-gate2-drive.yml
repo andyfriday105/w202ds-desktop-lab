@@ -67,7 +67,7 @@ jobs:
           # ---- rootfs bundle: verify parts, then concatenate into one tar.gz ----
           cd ../rootfs
           sha256sum -c SHA256SUMS.parts
-          mapfile -t PARTS < <(ls -1 *.part* | sort -V)
+          mapfile -t PARTS < <(ls -1 *.tar.gz.part* | sort -V)
           [ "${#PARTS[@]}" -gt 0 ] || { echo "::error::no rootfs parts found"; exit 1; }
           ROOTFS_NAME=$(awk 'NR==1{print $2}' SHA256SUMS)
           cat "${PARTS[@]}" > "../../stage/${ROOTFS_NAME}"
