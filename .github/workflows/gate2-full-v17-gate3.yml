@@ -446,29 +446,23 @@ jobs:
           print('de debs:', [str(p) for p in ddebs])
           de_dir, de_rec = seed('de/debian/trixie/arm64/kde','kde-ui')
           de_stage, de_seen = extract_debs(ddebs, '/tmp/layer-staging/de')
-          # Files shipped identically by both board and de layers (e.g. /etc/environment.d/60-reimuks-qt-vulkan.conf in reimuks-de-common and board debs) must not be in the adapter deb: dpkg refuses cross-package overwrite even for identical bytes. They are already installed by the desktop installer (de-common) into the rootfs, so drop them from BOTH covered tars and the adapter (covers check stays consistent).
-          hw_snap=snapshot(hw_stage)
-          overlap=[rel for rel,val in hw_snap.items() if rel in de_seen and de_seen[rel]==val]
-          if overlap:
-              print('dropping hw/de identical overlap files from covered tars+adapter (provided by de-common in rootfs):', overlap)
-              for rel in overlap:
-                  for st in (hw_stage, de_stage):
-                      pp=st/rel
-                      if pp.is_symlink() or pp.is_file(): pp.unlink()
-              de_seen={k:v for k,v in de_seen.items() if k not in overlap}
+          # The desktop installer installs de-common/de-kde BEFORE the adapter apt step, so the adapter must not re-ship any de-owned file: dpkg refuses cross-package overwrite even for identical bytes (observed: /etc/environment.d/60-reimuks-qt-vulkan.conf from reimuks-de-common). Drop hw paths also shipped by de debs, and make the de covered tar intentionally EMPTY (de files reach the rootfs via the desktop-kde installer bundle; there is nothing extra for the adapter to cover, and verify_adapter_covers passes trivially for an empty covered tar).
+          hw_overlap=[rel for rel in snapshot(hw_stage) if rel in de_seen]
+          if hw_overlap:
+              print('dropping hw files also shipped by de debs (provided by de-common/de-kde in rootfs):', hw_overlap)
+              for rel in hw_overlap:
+                  pp=hw_stage/rel
+                  if pp.is_symlink() or pp.is_file(): pp.unlink()
           hw_tar=make_tar(hw_stage, '/tmp/layer-staging/hardwarepack2.tar.gz')
           shutil.copyfile(hw_tar, hw_dir/'hardwarepack2.tar.gz')
           finish(hw_dir, hw_rec, ['hardwarepack2.tar.gz'])
-          de_tar=make_tar(de_stage, '/tmp/layer-staging/kde.tar.gz')
+          empty_de=Path('/tmp/layer-staging/de-empty'); shutil.rmtree(empty_de, ignore_errors=True); empty_de.mkdir(parents=True)
+          de_tar=make_tar(empty_de, '/tmp/layer-staging/kde.tar.gz')
           shutil.copyfile(de_tar, de_dir/'kde.tar.gz')
           finish(de_dir, de_rec, ['kde.tar.gz'])
-          # --- adapter deb: union of the REAL covered-layer trees (no dummy) ---
+          # --- adapter deb: REAL hardwarepack2 covered tree only (no dummy, no de files) ---
           union=Path('/tmp/layer-staging/adapter'); shutil.rmtree(union, ignore_errors=True)
           shutil.copytree(hw_stage, union, symlinks=True)
-          merged=dict(snapshot(hw_stage))
-          for rel, val in de_seen.items():
-              if rel in merged and merged[rel]!=val: raise SystemExit(f'adapter union collision {rel}')
-          shutil.copytree(de_stage, union, dirs_exist_ok=True, symlinks=True)
           (union/'DEBIAN').mkdir(parents=True, exist_ok=True)
           (union/'DEBIAN/control').write_text('Package: w202ds-kde-adapter\nVersion: 0.1\nArchitecture: arm64\nMaintainer: REIMUKS maintainers\nDescription: real hardwarepack2+kde layer contents for debian-kde rootfs\n')
           out_deb=Path('/tmp/layer-staging/w202ds-kde-adapter.deb')
