@@ -103,7 +103,7 @@ jobs:
           GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
         run: |
           set -euo pipefail
-          strip() { printf '%s' "${1:-}" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
+          strip() { printf '%s' "${1:-}" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e "s/^[\"']//" -e "s/[\"']$//"; }
           CID="$(strip "${GDRIVE_CLIENT_ID:-}")"
           CSEC="$(strip "${GDRIVE_CLIENT_SECRET:-}")"
           RT="$(strip "${GDRIVE_REFRESH_TOKEN:-}")"
@@ -112,6 +112,9 @@ jobs:
             exit 1
           fi
           echo "client_id len=${#CID} client_secret len=${#CSEC} refresh_token len=${#RT}"
+          [[ "$CID" == *.apps.googleusercontent.com ]] && echo "client_id suffix: googleusercontent OK" || echo "::warning::client_id suffix is not .apps.googleusercontent.com"
+          [[ "$CSEC" == GOCSPX-* ]] && echo "client_secret prefix: GOCSPX- OK" || echo "::warning::client_secret does not start with GOCSPX-"
+          [[ "$RT" == 1//* ]] && echo "refresh_token prefix: 1// OK" || echo "::warning::refresh_token does not start with 1// (unexpected format)"
           TOKEN_JSON=$(jq -cn --arg rt "$RT" '{access_token:"invalid",token_type:"Bearer",refresh_token:$rt,expiry:"2020-01-01T00:00:00Z"}')
           {
             echo "RCLONE_CONFIG_GDRIVE_TYPE=drive"
