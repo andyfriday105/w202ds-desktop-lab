@@ -793,7 +793,7 @@ jobs:
           gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1 || gh release create "$TAG" --repo "$REPO" --title "gate2 rootfs v17 (gate3-verified)" --notes "gate2-full-v17-gate3 run ${{ github.run_id }}"
           for name in $(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name'); do case "$name" in *.part*|SHA256SUMS|SHA256SUMS.parts) echo "deleting stale asset $name"; gh release delete-asset "$TAG" "$name" --repo "$REPO" --yes;; esac; done
           (cd /tmp/gate2-rootfs-split && for f in ./*; do echo "uploading $f"; gh release upload "$TAG" --repo "$REPO" "$f" --clobber; done)
-          for part in /tmp/gate2-rootfs-split/*.part*; do b=$(basename "$part"); remote=$(gh release view "$TAG" --repo "$REPO" --json assets --jq --arg n "$b" '.assets[] | select(.name==$n) | .size'); local=$(stat -c%s "$part"); [ "$remote" = "$local" ] || { echo "::error::uploaded size mismatch $b remote=$remote local=$local"; exit 1; }; echo "verified asset $b ($local bytes)"; done
+          for part in /tmp/gate2-rootfs-split/*.part*; do b=$(basename "$part"); remote=$(gh release view "$TAG" --repo "$REPO" --json assets --jq ".assets[] | select(.name==\"$b\") | .size"); local=$(stat -c%s "$part"); [ "$remote" = "$local" ] || { echo "::error::uploaded size mismatch $b remote=$remote local=$local"; exit 1; }; echo "verified asset $b ($local bytes)"; done
       - name: Upload gate2 boot artifacts to release
         timeout-minutes: 10
         working-directory: reimuks
@@ -819,4 +819,4 @@ jobs:
           gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1 || gh release create "$TAG" --repo "$REPO" --title "gate2 boot v17 (uboot/UEFI FD, esp, initramfs)" --notes "gate2-full-v17-gate3 run ${{ github.run_id }}"
           for name in $(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name'); do case "$name" in ${TAG}.tar.gz|SHA256SUMS.boot) echo "deleting stale asset $name"; gh release delete-asset "$TAG" "$name" --repo "$REPO" --yes;; esac; done
           for f in ./*; do echo "uploading $f"; gh release upload "$TAG" --repo "$REPO" "$f" --clobber; done
-          remote=$(gh release view "$TAG" --repo "$REPO" --json assets --jq --arg n "${TAG}.tar.gz" '.assets[] | select(.name==$n) | .size'); local=$(stat -c%s "${TAG}.tar.gz"); [ "$remote" = "$local" ] || { echo "::error::boot tar size mismatch remote=$remote local=$local"; exit 1; }; echo "verified boot asset (${local} bytes)"
+          remote=$(gh release view "$TAG" --repo "$REPO" --json assets --jq ".assets[] | select(.name==\"${TAG}.tar.gz\") | .size"); local=$(stat -c%s "${TAG}.tar.gz"); [ "$remote" = "$local" ] || { echo "::error::boot tar size mismatch remote=$remote local=$local"; exit 1; }; echo "verified boot asset (${local} bytes)"
