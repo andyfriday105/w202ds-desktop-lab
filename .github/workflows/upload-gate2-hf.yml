@@ -1,0 +1,226 @@
+# Pull gate2 release artifacts from the private build repo, verify them, and upload to Hugging Face Hub.
+#
+# Required repository secret:
+#   HF_TOKEN  Hugging Face token with write access (and repo creation permission if hf_repo is empty)
+name: upload-gate2-hf
+
+on:
+  workflow_dispatch:
+    inputs:
+      boot_tag:
+        description: "Private release tag for the boot bundle"
+        required: true
+        default: "gate2-boot-v17"
+      rootfs_tag:
+        description: "Private release tag for the rootfs bundle"
+        required: true
+        default: "gate2-rootfs-v17"
+      hf_repo:
+        description: "Target HF repo id <namespace>/<name>; empty = <token_user>/w202ds-gate2-v17"
+        required: false
+        default: ""
+      hf_repo_type:
+        description: "Hugging Face repo type"
+        required: true
+        type: choice
+        options:
+          - model
+          - dataset
+        default: "model"
+      hf_private:
+        description: "Create the auto-created repo as private"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upload-gate2-hf-${{ inputs.boot_tag }}-${{ inputs.rootfs_tag }}
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      SRC_REPO: andyfriday105/w202ds-cloud-build
+    steps:
+      - name: Download release assets from private repo
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT_PRIVATE }}
+          BOOT_TAG: ${{ inputs.boot_tag }}
+          ROOTFS_TAG: ${{ inputs.rootfs_tag }}
+        run: |
+          set -euo pipefail
+          rm -rf dl stage
+          mkdir -p dl/boot dl/rootfs stage
+          echo "Downloading ${SRC_REPO} ${BOOT_TAG} ..."
+          gh release download "$BOOT_TAG" --repo "$SRC_REPO" --dir dl/boot --clobber
+          echo "Downloading ${SRC_REPO} ${ROOTFS_TAG} ..."
+          gh release download "$ROOTFS_TAG" --repo "$SRC_REPO" --dir dl/rootfs --clobber
+          echo "=== downloaded ==="
+          find dl -type f -printf '%s\t%p\n' | sort -k2
+
+      - name: Verify checksums and assemble rootfs
+        run: |
+          set -euo pipefail
+          # ---- boot bundle ----
+          cd dl/boot
+          sha256sum -c SHA256SUMS.boot
+          BOOT_NAME=$(awk 'NR==1{print $2}' SHA256SUMS.boot)
+          cp "$BOOT_NAME" ../../stage/
+          cp SHA256SUMS.boot ../../stage/
+
+          # ---- rootfs bundle: verify parts, then concatenate into one tar.gz ----
+          cd ../rootfs
+          sha256sum -c SHA256SUMS.parts
+          mapfile -t PARTS < <(ls -1 *.tar.gz.part* | sort -V)
+          [ "${#PARTS[@]}" -gt 0 ] || { echo "::error::no rootfs parts found"; exit 1; }
+          ROOTFS_NAME=$(awk 'NR==1{print $2}' SHA256SUMS)
+          cat "${PARTS[@]}" > "../../stage/${ROOTFS_NAME}"
+          EXPECTED=$(awk 'NR==1{print $1}' SHA256SUMS)
+          ACTUAL=$(sha256sum "../../stage/${ROOTFS_NAME}" | awk '{print $1}')
+          echo "assembled rootfs: ${ROOTFS_NAME} expected=${EXPECTED} actual=${ACTUAL}"
+          if [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "::error::assembled rootfs sha256 mismatch"
+            exit 1
+          fi
+          cp SHA256SUMS ../../stage/SHA256SUMS.rootfs
+          cp SHA256SUMS.parts ../../stage/
+
+          cd ../..
+          echo "=== stage files ==="
+          ls -lh stage
+          ( cd stage && sha256sum -c SHA256SUMS.boot )
+          ( cd stage && sha256sum -c SHA256SUMS.rootfs )
+          rm -rf dl
+
+      - name: Install huggingface_hub
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user --upgrade "huggingface_hub[hf_xet]"
+          python3 -c "import huggingface_hub; print('huggingface_hub', huggingface_hub.__version__)"
+
+      - name: Resolve and create Hugging Face repo
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: ${{ inputs.hf_repo }}
+          HF_REPO_TYPE: ${{ inputs.hf_repo_type }}
+          HF_PRIVATE: ${{ inputs.hf_private }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import sys
+          from huggingface_hub import HfApi
+
+          token = (os.environ.get("HF_TOKEN") or "").strip().strip('"').strip("'")
+          if not token:
+              sys.exit("::error::HF_TOKEN secret is missing/empty")
+          api = HfApi(token=token)
+          try:
+              who = api.whoami()
+          except Exception as e:
+              sys.exit(f"::error::HF_TOKEN authentication failed: {e}")
+          user = who.get("name") or who.get("user")
+          print(f"HF account: {user}")
+          if not user:
+              sys.exit(f"::error::cannot determine HF account from whoami: {who}")
+
+          repo = (os.environ.get("HF_REPO") or "").strip().strip('"').strip("'")
+          if not repo:
+              repo = f"{user}/w202ds-gate2-v17"
+          repo_type = (os.environ.get("HF_REPO_TYPE") or "model").strip()
+          private = (os.environ.get("HF_PRIVATE") or "false").strip().lower() in ("1", "true", "yes")
+          try:
+              api.create_repo(repo_id=repo, repo_type=repo_type, private=private, exist_ok=True)
+          except Exception as e:
+              sys.exit(f"::error::failed to create/open HF repo {repo}: {e}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write(f"HF_REPO_ID={repo}\n")
+              f.write(f"HF_REPO_TYPE_RESOLVED={repo_type}\n")
+          print(f"HF repo ready: {repo} (type={repo_type}, private_if_new={private})")
+          PY
+
+      - name: Write README and upload artifacts to Hugging Face
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          BOOT_TAG: ${{ inputs.boot_tag }}
+          ROOTFS_TAG: ${{ inputs.rootfs_tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import sys
+          import time
+          from huggingface_hub import HfApi
+
+          token = (os.environ.get("HF_TOKEN") or "").strip().strip('"').strip("'")
+          repo = os.environ["HF_REPO_ID"].strip()
+          repo_type = os.environ.get("HF_REPO_TYPE_RESOLVED", "model").strip()
+
+          files = sorted(f for f in os.listdir("stage") if os.path.isfile(os.path.join("stage", f)))
+          lines = [
+              "# W202DS gate2 v17 artifacts",
+              "",
+              "Artifacts uploaded from GitHub Actions (`andyfriday105/w202ds-desktop-lab`).",
+              "",
+              "## Files",
+              "",
+          ]
+          for name in files:
+              lines.append(f"- `{name}` ({os.path.getsize(os.path.join('stage', name))} bytes)")
+          lines += [
+              "",
+              "## Source",
+              "",
+              "- private build repo: `" + os.environ.get("SRC_REPO", "andyfriday105/w202ds-cloud-build") + "`",
+              "- boot tag: `" + os.environ.get("BOOT_TAG", "") + "`",
+              "- rootfs tag: `" + os.environ.get("ROOTFS_TAG", "") + "`",
+              "",
+          ]
+          readme = "\n".join(lines)
+          with open("stage/README.md", "w", encoding="utf-8") as f:
+              f.write(readme)
+
+          api = HfApi(token=token)
+          print(f"Uploading {len(files)} artifact files + README.md to {repo} ({repo_type}) ...", flush=True)
+          t0 = time.time()
+          api.upload_folder(
+              folder_path="stage",
+              repo_id=repo,
+              repo_type=repo_type,
+              commit_message="Upload W202DS gate2 v17 boot and rootfs artifacts",
+              ignore_patterns=[".git*"],
+          )
+          print(f"upload_folder finished in {time.time() - t0:.1f}s", flush=True)
+
+          local = {name: os.path.getsize(os.path.join("stage", name)) for name in sorted(os.listdir("stage"))}
+          local = {k: v for k, v in local.items() if os.path.isfile(os.path.join("stage", k))}
+          info = api.get_paths_info(repo_id=repo, paths=list(local.keys()), repo_type=repo_type)
+          remote = {p.path: p.size for p in info if p is not None}
+          print("=== size verification ===")
+          for name, size in local.items():
+              rsize = remote.get(name)
+              print(f"{name}: local={size} remote={rsize}")
+              if rsize != size:
+                  sys.exit(f"::error::HF size mismatch for {name}: local={size} remote={rsize}")
+          print(f"HF UPLOAD VERIFIED: {len(local)} files match remote sizes")
+          prefix = "datasets/" if repo_type == "dataset" else ""
+          print(f"HF_REPO_URL=https://huggingface.co/{prefix}{repo}")
+          PY
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Hugging Face upload (gate2)"
+            echo ""
+            echo "- source repo: ${SRC_REPO}"
+            echo "- boot tag: ${{ inputs.boot_tag }}"
+            echo "- rootfs tag: ${{ inputs.rootfs_tag }}"
+            echo "- HF repo: ${{ env.HF_REPO_ID }}"
+            echo "- workflow run: ${{ github.run_id }}"
+          } >> "$GITHUB_STEP_SUMMARY" || true
