@@ -484,13 +484,8 @@ jobs:
           try: os.link(chosen.resolve(), dest)
           except OSError: shutil.copyfile(chosen, dest)
           finish(dist_dir, dist_rec, [chosen.name])
-          print('PY7 real receipts done')
+          print('PY7 real receipts done (kernel receipt + --plan run after kernel build, in PY8 prep step)')
           PY7
-          set +e
-          timeout 300 python3 -u reimuks.py --compose-config devices/w202ds/targets/debian-kde-remote-nouser.json --plan 2>&1 | tee /tmp/gate2-logs/plan3.log
-          ec=${PIPESTATUS[0]}
-          set -e
-          if [ "$ec" -ne 0 ]; then echo "::error::rootfs --plan failed exit=$ec"; tail -60 /tmp/gate2-logs/plan3.log; exit "$ec"; fi
       - name: gate2 kernel build (HEAD)
         timeout-minutes: 60
         working-directory: reimuks
@@ -662,6 +657,14 @@ jobs:
           echo ==dekde==; ls -la build/packages/de/debian/trixie/arm64/kde 2>/dev/null | head -20
           echo ==cache_plasma==; ls build/distributions/debian/trixie/arm64/cache/apt-de-kde/archives 2>/dev/null | grep -iE 'plasma-nm|nftables' | head -20
           echo ==adapter_receipt==; cat build/packages/adapters/w202ds/debian/trixie/arm64/kde-network/package.json | head -80
+      - name: rootfs --plan with real receipts (after kernel receipt exists)
+        working-directory: reimuks
+        run: |
+          set +e
+          timeout 300 python3 -u reimuks.py --compose-config devices/w202ds/targets/debian-kde-remote-nouser.json --plan 2>&1 | tee /tmp/gate2-logs/plan3.log
+          ec=${PIPESTATUS[0]}
+          set -e
+          if [ "$ec" -ne 0 ]; then echo "::error::rootfs --plan failed exit=$ec"; tail -60 /tmp/gate2-logs/plan3.log; exit "$ec"; fi
       - name: gate2 rootfs build attempt (public lab)
         timeout-minutes: 75
         working-directory: reimuks
