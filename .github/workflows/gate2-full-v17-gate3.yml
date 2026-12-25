@@ -526,7 +526,10 @@ jobs:
           timeout 1200 python3 -u reimuks.py --board w202ds --target initramfs efi --jobs "$(nproc)" 2>&1 | tee /tmp/gate2-logs/boot-initramfs-efi.log
           ec=${PIPESTATUS[0]}
           set -e
-          if [ "$ec" -ne 0 ]; then echo "::error::boot initramfs+efi failed exit=$ec"; tail -60 /tmp/gate2-logs/boot-initramfs-efi.log; exit "$ec"; fi
+          mkdir -p /tmp/gate2-logs/boot-work-logs
+          cp -a build/boards/w202ds/boot/work/logs/. /tmp/gate2-logs/boot-work-logs/ 2>/dev/null || true
+          ls -lh build/boards/w202ds/boot/work/logs/ 2>/dev/null || true
+          if [ "$ec" -ne 0 ]; then echo "::error::boot initramfs+efi failed exit=$ec"; tail -60 /tmp/gate2-logs/boot-initramfs-efi.log; echo "===== boot work logs (tail -150 each) ====="; for f in build/boards/w202ds/boot/work/logs/*; do [ -f "$f" ] || continue; echo "----- $f -----"; tail -150 "$f"; done; exit "$ec"; fi
       - name: boot build ESP image
         timeout-minutes: 15
         working-directory: reimuks
@@ -561,7 +564,10 @@ jobs:
           timeout 1200 python3 -u reimuks.py --board w202ds --target uefi --jobs "$(nproc)" 2>&1 | tee /tmp/gate2-logs/boot-uefi.log
           ec=${PIPESTATUS[0]}
           set -e
-          if [ "$ec" -ne 0 ]; then echo "::error::boot uefi failed exit=$ec"; tail -60 /tmp/gate2-logs/boot-uefi.log; exit "$ec"; fi
+          mkdir -p /tmp/gate2-logs/boot-work-logs
+          cp -a build/boards/w202ds/boot/work/logs/. /tmp/gate2-logs/boot-work-logs/ 2>/dev/null || true
+          ls -lh build/boards/w202ds/boot/work/logs/ 2>/dev/null || true
+          if [ "$ec" -ne 0 ]; then echo "::error::boot uefi failed exit=$ec"; tail -60 /tmp/gate2-logs/boot-uefi.log; echo "===== boot work logs (tail -150 each) ====="; for f in build/boards/w202ds/boot/work/logs/*; do [ -f "$f" ] || continue; echo "----- $f -----"; tail -150 "$f"; done; exit "$ec"; fi
           find build/boards/w202ds -name '*.fd' | head
       - name: gate2 kernel DTB + manifest augment (gate3 expected)
         working-directory: reimuks
@@ -681,7 +687,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: gate2-logs-${{ github.run_id }}
-          path: /tmp/gate2-logs/*.log
+          path: |
+            /tmp/gate2-logs/*.log
+            /tmp/gate2-logs/boot-work-logs/**
+            reimuks/build/boards/w202ds/boot/work/logs/**
           if-no-files-found: warn
           retention-days: 7
       - name: gate3 kernel consistency gate (manifest)
