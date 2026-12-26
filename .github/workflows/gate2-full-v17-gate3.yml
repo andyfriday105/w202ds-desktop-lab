@@ -578,22 +578,26 @@ jobs:
           rm -rf /tmp/gate2-esp-payload /tmp/gate2-esp-tree
           mkdir -p /tmp/gate2-esp-payload /tmp/gate2-esp-tree
           timeout 300 python3 -u scripts/boot_bundle.py --profile kde --image "$RT/Image" --initrd "$INITRD" --dtb "$RT/w202ds-server.dtb" --output /tmp/gate2-esp-payload/kde --root-partuuid "$ROOT_PARTUUID" --kernel-config "$RT/config" --options "systemd.unit=graphical.target" 2>&1 | tee /tmp/gate2-logs/boot-bundle-kde.log
-          timeout 300 python3 -u scripts/boot_bundle.py --profile server --image "$RT/Image" --initrd "$INITRD" --dtb "$RT/w202ds-server.dtb" --output /tmp/gate2-esp-payload/server --root-partuuid "$ROOT_PARTUUID" --kernel-config "$RT/config" 2>&1 | tee /tmp/gate2-logs/boot-bundle-server.log
+          # Single Linux profile only: this workflow builds the KDE rootfs, so the
+          # ESP carries exactly one Linux entry (DebianKDE). Shipping a DebianServer
+          # payload too (previous build) produced a second, duplicate Linux menu
+          # entry for a rootfs this workflow does not produce. The FD board config
+          # seeds built-in entries (android/DebianServer/DebianKDE/UEFITEST-Touch);
+          # on a fresh ESP discovery merge, built-ins whose loader file is absent
+          # from the ESP are dropped, so omitting EFI/DebianServer here removes that
+          # entry from the menu. Android (return to stock LK) and Tools loaders stay.
           cp -a "$ESPTREE/." /tmp/gate2-esp-tree/
           MERGED=/tmp/gate2-esp-tree
-          for prof in DebianKDE DebianServer; do
-            mkdir -p "$MERGED/EFI/$prof"
-            for pf in Image initramfs.cpio.lz4 board.dtb payload.bin linuxboot.conf; do test -s "/tmp/gate2-esp-payload/$(echo $prof | sed 's/Debian//;s/KDE/kde/;s/Server/server/')/EFI/$prof/$pf"; cp "/tmp/gate2-esp-payload/$(echo $prof | sed 's/Debian//;s/KDE/kde/;s/Server/server/')/EFI/$prof/$pf" "$MERGED/EFI/$prof/$pf"; done
-          done
+          rm -rf "$MERGED/EFI/DebianServer"
+          mkdir -p "$MERGED/EFI/DebianKDE"
+          for pf in Image initramfs.cpio.lz4 board.dtb payload.bin linuxboot.conf; do test -s "/tmp/gate2-esp-payload/kde/EFI/DebianKDE/$pf"; cp "/tmp/gate2-esp-payload/kde/EFI/DebianKDE/$pf" "$MERGED/EFI/DebianKDE/$pf"; done
           cp /tmp/gate2-esp-payload/kde/manifest.json "$MERGED/EFI/DebianKDE/boot-bundle-manifest.json"
-          cp /tmp/gate2-esp-payload/server/manifest.json "$MERGED/EFI/DebianServer/boot-bundle-manifest.json"
           mkdir -p "$MERGED/EFI/BOOT"
           cp "$MERGED/EFI/DebianKDE/bootaa64.efi" "$MERGED/EFI/BOOT/BOOTAA64.EFI"
           cp "$MERGED/EFI/DebianKDE/linuxboot.conf" "$MERGED/EFI/BOOT/linuxboot.conf"
-          echo "=== merged ESP tree (must be exactly the 20 files below) ==="
+          echo "=== merged ESP tree (must be exactly the 13 files below) ==="
           (cd "$MERGED" && find . -type f | sort)
           echo "=== linuxboot.conf (kde) ==="; cat "$MERGED/EFI/DebianKDE/linuxboot.conf"
-          echo "=== linuxboot.conf (server) ==="; cat "$MERGED/EFI/DebianServer/linuxboot.conf"
           HT="$PWD/host-esp-tools"; mkdir -p "$HT"
           ln -sf /usr/sbin/mkfs.fat "$HT/mkfs.fat"; ln -sf /usr/sbin/fsck.fat "$HT/fsck.fat"; ln -sf /usr/bin/mcopy "$HT/mcopy"; ln -sf /usr/bin/mtype "$HT/mtype"
           set +e
@@ -858,7 +862,10 @@ jobs:
           IMG=RT/'Image'; DTB=RT/'w202ds-server.dtb'; MODS=RT/'modules.tar'; INITRD=ART/'initramfs-arm64.cpio.lz4'
           for label,p in [('kernel Image',IMG),('DTB',DTB),('modules.tar',MODS),('initramfs',INITRD),('kernel config',RT/'config')]:
               chk(p.is_file() and sz(p)>0, label+' standalone exists non-empty: '+str(p))
-          if IMG.is_file(): chk(IMG.read_bytes()[56:60]==b'ARM\x64', 'Image ARM64 magic')
+          if IMG.is_file():
+              chk(IMG.read_bytes()[56:60]==b'ARM\x64', 'Image ARM64 magic')
+              mrel=re.search(rb'Linux version ([0-9][^\s]*)', IMG.read_bytes())
+              chk(bool(mrel) and mrel.group(1).decode(errors='ignore')==man.get('release'), 'Image embedded Linux version == manifest.release (%s)'%(mrel.group(1).decode(errors='ignore') if mrel else 'none found'))
           if DTB.is_file():
               d=DTB.read_bytes(); chk(d[:4]==b'\xd0\x0d\xfe\xed' and 40<=len(d)<=0x100000, 'DTB magic/size (%d bytes)'%len(d))
           if INITRD.is_file(): chk(INITRD.read_bytes()[:4]==b'\x02\x21\x4c\x18', 'initramfs legacy LZ4 magic')
@@ -869,6 +876,7 @@ jobs:
               try:
                   names=tarfile.open(MODS).getnames(); kos=[n for n in names if n.endswith('.ko')]
                   chk(len(kos)==len(man.get('module_hashes') or {}), 'modules.tar ko count %d == manifest module_hashes %d'%(len(kos),len(man.get('module_hashes') or {})))
+                  chk(bool(kos) and all(n.startswith((man.get('release') or '')+'/') for n in kos), 'modules.tar ko paths all under manifest.release/ directory')
               except Exception as e: chk(False, 'modules.tar readable: %r'%e)
           iman_p=ART/'initramfs.manifest.json'
           chk(iman_p.is_file(), 'initramfs.manifest.json exists')
@@ -876,11 +884,11 @@ jobs:
           MERGED=Path('/tmp/gate2-esp-tree')
           expected={'EFI/Android/bootaa64.efi','EFI/BOOT/BOOTAA64.EFI','EFI/BOOT/linuxboot.conf',
             'EFI/Tools/AndroidBoot.efi','EFI/Tools/HandoffProbe.efi','EFI/Tools/TouchScope.efi'}
-          for prof in ('DebianKDE','DebianServer'):
-              for fn in ('bootaa64.efi','Image','initramfs.cpio.lz4','board.dtb','payload.bin','linuxboot.conf','boot-bundle-manifest.json'):
-                  expected.add('EFI/%s/%s'%(prof,fn))
+          for fn in ('bootaa64.efi','Image','initramfs.cpio.lz4','board.dtb','payload.bin','linuxboot.conf','boot-bundle-manifest.json'):
+              expected.add('EFI/DebianKDE/%s'%fn)
           actual={p.relative_to(MERGED).as_posix() for p in MERGED.rglob('*') if p.is_file()} if MERGED.is_dir() else set()
-          chk(actual==expected, 'merged ESP tree file set == expected 20 files (missing=%s extra=%s)'%(sorted(expected-actual),sorted(actual-expected)))
+          chk(actual==expected, 'merged ESP tree file set == expected 13 files, single Linux profile (missing=%s extra=%s)'%(sorted(expected-actual),sorted(actual-expected)))
+          chk(not (MERGED/'EFI/DebianServer').exists(), 'no DebianServer directory in merged ESP (single Linux entry)')
           for rel in sorted(expected):
               p=MERGED/rel; chk(p.is_file() and sz(p)>0, 'ESP file non-empty '+rel)
           espjson_p=ART/'esp.img.json'; espimg_p=ART/'esp.img'
@@ -900,7 +908,7 @@ jobs:
                   if '=' in line and not line.startswith('#'):
                       k,v=line.split('=',1); out[k.strip()]=v.strip()
               return out
-          for prof in ('DebianKDE','DebianServer'):
+          for prof in ('DebianKDE',):
               conf=parse_conf(MERGED/'EFI'/prof/'linuxboot.conf')
               chk(set(conf)=={'kernel','initramfs','dtb','metadata','root-partuuid','options'}, prof+' linuxboot.conf keys exact: '+str(sorted(conf)))
               chk(conf.get('root-partuuid')==ROOT, prof+' root-partuuid == dispatched ROOT_PARTUUID')
@@ -946,7 +954,7 @@ jobs:
               except Exception: return False
           for rel in sorted(expected):
               if rel.lower().endswith('.efi'): chk(pe_ok(MERGED/rel), 'ESP EFI PE/AArch64 '+rel)
-          for rel in ('EFI/Android/bootaa64.efi','EFI/DebianServer/bootaa64.efi','EFI/DebianKDE/bootaa64.efi','EFI/Tools/AndroidBoot.efi','EFI/Tools/HandoffProbe.efi','EFI/Tools/TouchScope.efi'):
+          for rel in ('EFI/Android/bootaa64.efi','EFI/DebianKDE/bootaa64.efi','EFI/Tools/AndroidBoot.efi','EFI/Tools/HandoffProbe.efi','EFI/Tools/TouchScope.efi'):
               a=AB/'ESP'/rel; b=MERGED/rel
               chk(a.is_file() and b.is_file() and sha(a)==sha(b), 'loader ESP tree == merged ESP: '+rel)
           chk((MERGED/'EFI/BOOT/BOOTAA64.EFI').is_file() and sha(MERGED/'EFI/BOOT/BOOTAA64.EFI')==sha(MERGED/'EFI/DebianKDE/bootaa64.efi'), 'BOOTAA64.EFI == DebianKDE loader')
@@ -1031,7 +1039,7 @@ jobs:
           chk(set(tf)==set(rec.get('files',{})), 'staged esp-tree file set == esp.img.json (%d files)'%len(tf))
           for rel,meta in (rec.get('files') or {}).items():
               p=tf.get(rel); chk(p is not None and sz(p)==meta.get('bytes') and sha(p)==meta.get('sha256'), 'staged esp-tree '+rel)
-          for prof in ('DebianKDE','DebianServer'):
+          for prof in ('DebianKDE',):
               conf={}
               for line in (tree/'EFI'/prof/'linuxboot.conf').read_text().splitlines():
                   if '=' in line: k,v=line.split('=',1); conf[k.strip()]=v.strip()
@@ -1048,21 +1056,57 @@ jobs:
             '',
             'FLASH MAP (partition payloads, no GPT in this tar):',
             '  artifacts/boot/resident/uboot-b-uefi.img (5242880 bytes, sha256 %s)'%sha(AB/'resident/uboot-b-uefi.img'),
-            '    -> uboot_b partition ONLY (5 MiB LK container). Do NOT flash boot_a.',
+            '    -> uboot_b partition ONLY (5 MiB LK container, via EDL/spd_dump write_part uboot_b).',
+            '    Do NOT flash it to boot_b (that is the Android kernel partition) and do NOT touch boot_a/uboot_a.',
             '  artifacts/esp.img (536870912 bytes, sha256 %s)'%sha(A/'esp.img'),
-            '    -> esp partition (512 MiB FAT32). Contains loaders + LinuxBoot payloads.',
-            '    Equivalent tree: esp-tree/ (copy esp-tree/EFI/... onto an existing ESP to',
-            '    preserve EFI/BOOT/pj4edk/settings*.bin + config.json; whole-esp.img flash resets them).',
+            '    -> the single GPT ESP partition (ef00, 512 MiB FAT32), written whole (dd or stock fastboot).',
+            '    Do NOT use the PocketJS LK fastboot raw download for this file: its raw limit is 128 MiB.',
+            '    Equivalent authoritative tree: esp-tree/ (copy esp-tree/EFI/... onto an existing ESP only if',
+            '    you also delete EFI/BOOT/pj4edk/config.json there so the menu rescans; otherwise a stale',
+            '    saved config keeps showing old entries). artifacts/boot/ESP/ is the upstream loader-only',
+            '    incremental tree and is NOT the flash tree; do not copy it over esp-tree/.',
+            '    No startup.nsh is needed: boot flow is FD PocketJS menu -> unique GPT ESP -> LinuxBoot conf.',
             '  artifacts/boot/w202ds.fd (2097152 bytes) + ramboot.img: UEFI FD payload for',
             '    RAMBoot/fastboot staging tests; the resident flash image above already embeds them.',
             '  artifacts/boot/uboot-mod.bin: LK baseline INPUT used to package uboot-b-uefi.img.',
             '    Do NOT flash it directly to any partition.',
             '  kernel-export/desktop/{Image,w202ds-server.dtb,modules.tar,config}: standalone',
             '    kernel/DTB/modules matching kernel/manifest.json (also embedded in esp-tree).',
-            '  rootfs release parts (gate2-rootfs-v17) are flashed separately to the linux',
-            '    partition whose PARTUUID is the root_partuuid above. If the GPT linux',
-            '    partition is recreated, its PARTUUID changes: regenerate esp.img (boot_bundle.py',
-            '    --root-partuuid <new>) or update linuxboot.conf root-partuuid= on the ESP.',
+            '  rootfs release parts (gate2-rootfs-v17): cat the parts together into one tar.gz, mount the',
+            '    linux partition (ext4) and EXTRACT the tar into it. Never dd the tar.gz onto the partition.',
+            '',
+            'EXPECTED MENU (why you may see several entries):',
+            '  The FD board config seeds built-in entries android, DebianServer, DebianKDE and',
+            '  UEFITEST-Touch. On a fresh ESP (no EFI/BOOT/pj4edk/config.json) discovery keeps only',
+            '  built-ins whose loader file exists on the ESP and adds scanned EFI/<system>/BOOTAA64.EFI',
+            '  entries (BOOT and Tools dirs are excluded from scanning). This ESP intentionally ships',
+            '  exactly ONE Linux system (DebianKDE) plus the Android return-to-LK loader and Tools',
+            '  diagnostics, so the expected menu is: android, DebianKDE, UEFITEST-Touch. DebianServer',
+            '  is deliberately absent. If you still see four entries including DebianServer AND selecting',
+            '  DebianKDE returns instantly with no Linux EFI progress lines, the ESP was NOT opened',
+            '  (see device checks below); the four names are then just the unfiltered built-in defaults.',
+            '',
+            'DEVICE CHECKS BEFORE FLASHING (run in recovery/stock fastboot-booted Linux/Android shell):',
+            '  1) GPT shape:  sgdisk -p /dev/block/sda   (use the eMMC by-name disk node on your unit)',
+            '     Require EXACTLY ONE partition with type ef00 (ESP, about 512 MiB) and one linux',
+            '     partition (type 8300). PocketJS refuses to open the ESP when zero or MORE THAN ONE',
+            '     GPT ESP-type partitions exist. Re-running partition_w202ds.sh adds another ESP and',
+            '     another linux partition with a NEW PARTUUID; do not run it twice.',
+            '  2) Root PARTUUID:  blkid -s PARTUUID -o value /dev/block/by-name/linux',
+            '     must equal the root-partuuid= in EFI/DebianKDE/linuxboot.conf on the ESP (above).',
+            '     If it differs because the GPT was recreated: either edit root-partuuid= in BOTH',
+            '     EFI/DebianKDE/linuxboot.conf and EFI/BOOT/linuxboot.conf on the mounted ESP (the',
+            '     payload.bin CRC does not cover the conf, so editing is safe), or redispatch the',
+            '     gate2 workflow with the root_partuuid input set to the blkid value and reflash esp.img.',
+            '  3) ESP contents:  mount -t vfat /dev/block/by-name/esp /mnt/esp; ls -R /mnt/esp/EFI;',
+            '     cat /mnt/esp/EFI/DebianKDE/linuxboot.conf   (compare with esp-tree/ in this tar)',
+            '  4) Rootfs identity:  mount /dev/block/by-name/linux /mnt/root;',
+            '     cat /mnt/root/usr/lib/reimuks/kernel-release  (must equal the kernel release above);',
+            '     cat /mnt/root/usr/lib/reimuks/kernel-image.sha256 (must equal manifest image_sha256);',
+            '     ls /mnt/root/usr/lib/modules/  (must contain that release directory)',
+            '  5) If you copied esp-tree files onto an existing ESP instead of flashing esp.img whole:',
+            '     rm /mnt/esp/EFI/BOOT/pj4edk/config.json  (forces a fresh menu scan on next boot),',
+            '     or use Settings > Reload boot list in the PocketJS menu.',
             '',
             'STAGED FILES (sha256  bytes  path):']
           for rel in rels:
@@ -1083,7 +1127,7 @@ jobs:
            'artifacts/boot/w202ds.fd','artifacts/boot/ramboot.img','artifacts/boot/firmware-manifest.json','artifacts/boot/resident/uboot-b-uefi.img','artifacts/boot/resident/manifest.json','artifacts/boot/uboot-mod.bin',
            'artifacts/boot/ESP/EFI/DebianKDE/bootaa64.efi','artifacts/boot/ESP/EFI/DebianServer/bootaa64.efi','artifacts/boot/ESP/EFI/Android/bootaa64.efi','artifacts/boot/efi/bin/DebianKde.efi',
            'esp-tree/EFI/DebianKDE/linuxboot.conf','esp-tree/EFI/DebianKDE/Image','esp-tree/EFI/DebianKDE/initramfs.cpio.lz4','esp-tree/EFI/DebianKDE/board.dtb','esp-tree/EFI/DebianKDE/payload.bin',
-           'esp-tree/EFI/DebianServer/linuxboot.conf','esp-tree/EFI/BOOT/BOOTAA64.EFI','esp-tree/EFI/BOOT/linuxboot.conf',
+           'esp-tree/EFI/BOOT/BOOTAA64.EFI','esp-tree/EFI/BOOT/linuxboot.conf',
            'kernel/manifest.json','kernel-export/desktop/identity.json','kernel-export/desktop/Image','kernel-export/desktop/w202ds-server.dtb','kernel-export/desktop/modules.tar','kernel-export/desktop/config',
            'README_BOOT_FLASH.txt','BOOT_SHA256SUMS.txt']
           missing=[r for r in req if r not in names]
