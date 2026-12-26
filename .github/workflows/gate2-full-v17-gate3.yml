@@ -1,6 +1,12 @@
 name: gate2-full-v17-gate3
 on:
   workflow_dispatch:
+    inputs:
+      root_partuuid:
+        description: "GPT PARTUUID of the target linux rootfs partition on the device (blkid -s PARTUUID -o value <linux-part>). Baked into ESP linuxboot.conf; wrong value = initramfs cannot find root."
+        required: true
+        type: string
+        default: "20e4be98-1dd2-11b2-8d6a-eb10fa405d25"
 permissions:
   contents: write
 concurrency:
@@ -13,6 +19,8 @@ jobs:
   sdk:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    env:
+      ROOT_PARTUUID: ${{ inputs.root_partuuid }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -534,25 +542,67 @@ jobs:
           cp -a build/boards/w202ds/boot/work/logs/. /tmp/gate2-logs/boot-work-logs/ 2>/dev/null || true
           ls -lh build/boards/w202ds/boot/work/logs/ 2>/dev/null || true
           if [ "$ec" -ne 0 ]; then echo "::error::boot initramfs+efi failed exit=$ec"; tail -60 /tmp/gate2-logs/boot-initramfs-efi.log; echo "===== boot work logs (tail -150 each) ====="; for f in build/boards/w202ds/boot/work/logs/*; do [ -f "$f" ] || continue; echo "----- $f -----"; tail -150 "$f"; done; exit "$ec"; fi
-      - name: boot build ESP image
+      - name: boot build ESP image (complete linuxboot payload)
         timeout-minutes: 15
         working-directory: reimuks
         run: |
           set -a
           . build/boot-tools/env.sh
           set +a
-          ESPTREE=$(find build/boards/w202ds -type d -name ESP 2>/dev/null | sort | head -1)
-          echo "ESP tree: $ESPTREE"
-          [ -n "$ESPTREE" ] && [ -d "$ESPTREE" ] || { echo "::error::no ESP tree found under build/boards/w202ds"; exit 1; }
-          find "$ESPTREE" -name '*.efi' | grep -q . || { echo "::error::ESP tree $ESPTREE has no .efi application"; exit 1; }
+          # Pinned loader tree published by the efi boot stage (artifacts/boot/ESP).
+          # The old "find ... -name ESP | sort | head -1" + any-.efi assertion could
+          # silently pick a wrong/incomplete tree; require the exact six loaders.
+          ESPTREE="$PWD/build/boards/w202ds/artifacts/boot/ESP"
+          echo "ESP loader tree: $ESPTREE"
+          [ -d "$ESPTREE" ] || { echo "::error::pinned ESP loader tree missing: $ESPTREE"; exit 1; }
+          for f in EFI/Android/bootaa64.efi EFI/DebianServer/bootaa64.efi EFI/DebianKDE/bootaa64.efi EFI/Tools/AndroidBoot.efi EFI/Tools/HandoffProbe.efi EFI/Tools/TouchScope.efi; do
+            test -s "$ESPTREE/$f" || { echo "::error::ESP loader missing/empty: $f"; exit 1; }
+          done
+          echo "$ROOT_PARTUUID" | grep -Eiq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' || { echo "::error::ROOT_PARTUUID not a canonical GPT UUID: $ROOT_PARTUUID"; exit 1; }
+          case "$ROOT_PARTUUID" in 00000000-*|01234567-*|12345678-*) echo "::error::ROOT_PARTUUID looks like a placeholder/example: $ROOT_PARTUUID"; exit 1;; esac
+          RT=build/boards/w202ds/kernel-export/desktop
+          SRC=devices/w202ds/kernel/devicetree/w202ds-server.dts
+          test -f "$SRC" || { echo "::error::DTB source missing: $SRC"; exit 1; }
+          if [ ! -f "$RT/w202ds-server.dtb" ]; then dtc -I dts -O dtb -o "$RT/w202ds-server.dtb" "$SRC"; fi
+          test -s "$RT/w202ds-server.dtb"
+          test -s "$RT/Image"; test -s "$RT/config"
+          INITRD=build/boards/w202ds/artifacts/initramfs-arm64.cpio.lz4
+          test -s "$INITRD"
+          echo "ESP payload inputs:"; ls -lh "$RT/Image" "$RT/config" "$RT/w202ds-server.dtb" "$INITRD"
+          # LinuxBoot contract (efi/LinuxBoot): loader reads linuxboot.conf in its OWN
+          # directory, which must name kernel/initramfs/dtb/metadata/root-partuuid on
+          # the ESP. A loader-only esp.img (the v17 bug) wipes those payload files when
+          # flashed as a whole ESP partition and the device returns to the menu.
+          # boot_bundle.py assembles EFI/<Profile>/{Image,initramfs.cpio.lz4,board.dtb,
+          # payload.bin,linuxboot.conf} and validates Image/initrd/DTB formats + CRCs.
+          rm -rf /tmp/gate2-esp-payload /tmp/gate2-esp-tree
+          mkdir -p /tmp/gate2-esp-payload /tmp/gate2-esp-tree
+          timeout 300 python3 -u scripts/boot_bundle.py --profile kde --image "$RT/Image" --initrd "$INITRD" --dtb "$RT/w202ds-server.dtb" --output /tmp/gate2-esp-payload/kde --root-partuuid "$ROOT_PARTUUID" --kernel-config "$RT/config" --options "systemd.unit=graphical.target" 2>&1 | tee /tmp/gate2-logs/boot-bundle-kde.log
+          timeout 300 python3 -u scripts/boot_bundle.py --profile server --image "$RT/Image" --initrd "$INITRD" --dtb "$RT/w202ds-server.dtb" --output /tmp/gate2-esp-payload/server --root-partuuid "$ROOT_PARTUUID" --kernel-config "$RT/config" 2>&1 | tee /tmp/gate2-logs/boot-bundle-server.log
+          cp -a "$ESPTREE/." /tmp/gate2-esp-tree/
+          MERGED=/tmp/gate2-esp-tree
+          for prof in DebianKDE DebianServer; do
+            mkdir -p "$MERGED/EFI/$prof"
+            for pf in Image initramfs.cpio.lz4 board.dtb payload.bin linuxboot.conf; do test -s "/tmp/gate2-esp-payload/$(echo $prof | sed 's/Debian//;s/KDE/kde/;s/Server/server/')/EFI/$prof/$pf"; cp "/tmp/gate2-esp-payload/$(echo $prof | sed 's/Debian//;s/KDE/kde/;s/Server/server/')/EFI/$prof/$pf" "$MERGED/EFI/$prof/$pf"; done
+          done
+          cp /tmp/gate2-esp-payload/kde/manifest.json "$MERGED/EFI/DebianKDE/boot-bundle-manifest.json"
+          cp /tmp/gate2-esp-payload/server/manifest.json "$MERGED/EFI/DebianServer/boot-bundle-manifest.json"
+          mkdir -p "$MERGED/EFI/BOOT"
+          cp "$MERGED/EFI/DebianKDE/bootaa64.efi" "$MERGED/EFI/BOOT/BOOTAA64.EFI"
+          cp "$MERGED/EFI/DebianKDE/linuxboot.conf" "$MERGED/EFI/BOOT/linuxboot.conf"
+          echo "=== merged ESP tree (must be exactly the 20 files below) ==="
+          (cd "$MERGED" && find . -type f | sort)
+          echo "=== linuxboot.conf (kde) ==="; cat "$MERGED/EFI/DebianKDE/linuxboot.conf"
+          echo "=== linuxboot.conf (server) ==="; cat "$MERGED/EFI/DebianServer/linuxboot.conf"
           HT="$PWD/host-esp-tools"; mkdir -p "$HT"
           ln -sf /usr/sbin/mkfs.fat "$HT/mkfs.fat"; ln -sf /usr/sbin/fsck.fat "$HT/fsck.fat"; ln -sf /usr/bin/mcopy "$HT/mcopy"; ln -sf /usr/bin/mtype "$HT/mtype"
           set +e
-          timeout 600 python3 -u reimuks.py --board w202ds --target esp --esp-tree "$ESPTREE" --esp-size-mib 512 --esp-tools "$HT" 2>&1 | tee /tmp/gate2-logs/boot-esp.log
+          timeout 600 python3 -u reimuks.py --board w202ds --target esp --esp-tree "$MERGED" --esp-size-mib 512 --esp-tools "$HT" 2>&1 | tee /tmp/gate2-logs/boot-esp.log
           ec=${PIPESTATUS[0]}
           set -e
           if [ "$ec" -ne 0 ]; then echo "::error::boot esp failed exit=$ec"; tail -60 /tmp/gate2-logs/boot-esp.log; exit "$ec"; fi
           ls -lh build/boards/w202ds/artifacts/esp.img
+          cat build/boards/w202ds/artifacts/esp.img.json
       - name: boot build UEFI FD + full firmware
         timeout-minutes: 25
         working-directory: reimuks
@@ -586,12 +636,18 @@ jobs:
         run: |
           RT=build/boards/w202ds/kernel-export/desktop
           SRC=devices/w202ds/kernel/devicetree/w202ds-server.dts
-          if [ -f "$SRC" ]; then dtc -I dts -O dtb -o "$RT/w202ds-server.dtb" "$SRC"; fi
+          test -f "$SRC" || { echo "::error::DTB source missing: $SRC"; exit 1; }
+          # Reuse the DTB already compiled for the ESP payload step (same file/hash);
+          # never silently skip DTB creation.
+          if [ ! -f "$RT/w202ds-server.dtb" ]; then dtc -I dts -O dtb -o "$RT/w202ds-server.dtb" "$SRC"; fi
+          test -s "$RT/w202ds-server.dtb" || { echo "::error::DTB missing/empty: $RT/w202ds-server.dtb"; exit 1; }
           MAN=build/boards/w202ds/kernel/manifest.json
           REL=$(python3 -c "import json;print(json.load(open('$RT/identity.json'))['release'])")
           tar -C "$RT/modules" -cf "$RT/modules.tar" "$REL"
           MSHA=$(sha256sum "$RT/modules.tar" | awk '{print $1}')
-          DTBSHA=""; [ -f "$RT/w202ds-server.dtb" ] && DTBSHA=$(sha256sum "$RT/w202ds-server.dtb" | awk '{print $1}')
+          test -s "$RT/modules.tar"
+          DTBSHA=$(sha256sum "$RT/w202ds-server.dtb" | awk '{print $1}')
+          [ -n "$DTBSHA" ]
           python3 - "$MAN" "$MSHA" "$DTBSHA" "${{ github.run_id }}" <<'PYA'
           import json,sys
           man,msha,dsha,runid=sys.argv[1:5]
@@ -774,6 +830,131 @@ jobs:
           print('GATE3 FAILS',fails, flush=True)
           raise SystemExit(1 if fails else 0)
           PYB
+      - name: boot completeness gate (ESP payload + hashes, before publish)
+        timeout-minutes: 10
+        working-directory: reimuks
+        run: |
+          python3 -u - <<'PYBOOT'
+          import os, json, hashlib, struct, zlib, tarfile, re
+          from pathlib import Path
+          fails=[]
+          def chk(c,m):
+              print(('PASS ' if c else 'FAIL ')+m, flush=True)
+              if not c: fails.append(m)
+          def sha(p): return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+          def sz(p):
+              try: return Path(p).stat().st_size
+              except OSError: return -1
+          ROOT=os.environ.get('ROOT_PARTUUID','')
+          chk(bool(re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', ROOT or '')), 'ROOT_PARTUUID canonical: '+ROOT)
+          chk(not ROOT.lower().startswith(('00000000-','01234567-','12345678-')), 'ROOT_PARTUUID not placeholder/zero')
+          man=json.load(open('build/boards/w202ds/kernel/manifest.json'))
+          ident=json.load(open('build/boards/w202ds/kernel-export/desktop/identity.json'))
+          for k in ('image_sha256','modules_sha256','dtb_sha256','release','module_hashes'):
+              chk(bool(man.get(k)), 'manifest has '+k)
+          RT=Path('build/boards/w202ds/kernel-export/desktop')
+          ART=Path('build/boards/w202ds/artifacts')
+          AB=ART/'boot'
+          IMG=RT/'Image'; DTB=RT/'w202ds-server.dtb'; MODS=RT/'modules.tar'; INITRD=ART/'initramfs-arm64.cpio.lz4'
+          for label,p in [('kernel Image',IMG),('DTB',DTB),('modules.tar',MODS),('initramfs',INITRD),('kernel config',RT/'config')]:
+              chk(p.is_file() and sz(p)>0, label+' standalone exists non-empty: '+str(p))
+          if IMG.is_file(): chk(IMG.read_bytes()[56:60]==b'ARM\x64', 'Image ARM64 magic')
+          if DTB.is_file():
+              d=DTB.read_bytes(); chk(d[:4]==b'\xd0\x0d\xfe\xed' and 40<=len(d)<=0x100000, 'DTB magic/size (%d bytes)'%len(d))
+          if INITRD.is_file(): chk(INITRD.read_bytes()[:4]==b'\x02\x21\x4c\x18', 'initramfs legacy LZ4 magic')
+          if IMG.is_file(): chk(sha(IMG)==man.get('image_sha256')==ident.get('image_sha256'), 'Image sha == manifest/identity image_sha256')
+          if DTB.is_file(): chk(sha(DTB)==man.get('dtb_sha256'), 'DTB sha == manifest.dtb_sha256')
+          if MODS.is_file():
+              chk(sha(MODS)==man.get('modules_sha256'), 'modules.tar sha == manifest.modules_sha256')
+              try:
+                  names=tarfile.open(MODS).getnames(); kos=[n for n in names if n.endswith('.ko')]
+                  chk(len(kos)==len(man.get('module_hashes') or {}), 'modules.tar ko count %d == manifest module_hashes %d'%(len(kos),len(man.get('module_hashes') or {})))
+              except Exception as e: chk(False, 'modules.tar readable: %r'%e)
+          iman_p=ART/'initramfs.manifest.json'
+          chk(iman_p.is_file(), 'initramfs.manifest.json exists')
+          if iman_p.is_file() and INITRD.is_file(): chk(sha(INITRD)==json.load(open(iman_p)).get('sha256'), 'initramfs sha == initramfs.manifest.json')
+          MERGED=Path('/tmp/gate2-esp-tree')
+          expected={'EFI/Android/bootaa64.efi','EFI/BOOT/BOOTAA64.EFI','EFI/BOOT/linuxboot.conf',
+            'EFI/Tools/AndroidBoot.efi','EFI/Tools/HandoffProbe.efi','EFI/Tools/TouchScope.efi'}
+          for prof in ('DebianKDE','DebianServer'):
+              for fn in ('bootaa64.efi','Image','initramfs.cpio.lz4','board.dtb','payload.bin','linuxboot.conf','boot-bundle-manifest.json'):
+                  expected.add('EFI/%s/%s'%(prof,fn))
+          actual={p.relative_to(MERGED).as_posix() for p in MERGED.rglob('*') if p.is_file()} if MERGED.is_dir() else set()
+          chk(actual==expected, 'merged ESP tree file set == expected 20 files (missing=%s extra=%s)'%(sorted(expected-actual),sorted(actual-expected)))
+          for rel in sorted(expected):
+              p=MERGED/rel; chk(p.is_file() and sz(p)>0, 'ESP file non-empty '+rel)
+          espjson_p=ART/'esp.img.json'; espimg_p=ART/'esp.img'
+          chk(espjson_p.is_file() and espimg_p.is_file(), 'esp.img + esp.img.json exist')
+          if espjson_p.is_file():
+              rec=json.load(open(espjson_p))
+              chk(set(rec.get('files',{}))==expected, 'esp.img.json files == merged ESP tree files')
+              for rel,meta in (rec.get('files') or {}).items():
+                  p=MERGED/rel
+                  if p.is_file(): chk(sz(p)==meta.get('bytes') and sha(p)==meta.get('sha256'), 'esp.img.json entry '+rel)
+          if espimg_p.is_file() and espjson_p.is_file():
+              rec=json.load(open(espjson_p))
+              chk(sz(espimg_p)==536870912 and sha(espimg_p)==rec.get('sha256'), 'esp.img 512MiB sha == esp.img.json')
+          def parse_conf(p):
+              out={}
+              for line in Path(p).read_text().splitlines():
+                  if '=' in line and not line.startswith('#'):
+                      k,v=line.split('=',1); out[k.strip()]=v.strip()
+              return out
+          for prof in ('DebianKDE','DebianServer'):
+              conf=parse_conf(MERGED/'EFI'/prof/'linuxboot.conf')
+              chk(set(conf)=={'kernel','initramfs','dtb','metadata','root-partuuid','options'}, prof+' linuxboot.conf keys exact: '+str(sorted(conf)))
+              chk(conf.get('root-partuuid')==ROOT, prof+' root-partuuid == dispatched ROOT_PARTUUID')
+              for kk in ('kernel','initramfs','dtb','metadata'):
+                  tgt=MERGED/conf.get(kk,'').lstrip('/')
+                  chk(conf.get(kk,'').startswith('/EFI/%s/'%prof) and tgt.is_file() and sz(tgt)>0, prof+' conf '+kk+' -> '+str(conf.get(kk)))
+              meta=(MERGED/conf.get('metadata','').lstrip('/')).read_bytes() if conf else b''
+              vals=struct.unpack('<8s6I',meta) if len(meta)==32 else ()
+              kk_=MERGED/conf.get('kernel','').lstrip('/'); ii_=MERGED/conf.get('initramfs','').lstrip('/'); dd_=MERGED/conf.get('dtb','').lstrip('/')
+              ok=vals[:1]==(b'W202LX01',) and kk_.is_file() and ii_.is_file() and dd_.is_file() and vals[1:]==(sz(kk_),sz(ii_),sz(dd_),zlib.crc32(kk_.read_bytes())&0xffffffff,zlib.crc32(ii_.read_bytes())&0xffffffff,zlib.crc32(dd_.read_bytes())&0xffffffff)
+              chk(bool(ok), prof+' payload.bin magic/lengths/CRC32 match Image/initramfs/DTB')
+              if kk_.is_file(): chk(sha(kk_)==man.get('image_sha256'), prof+' ESP Image sha == manifest')
+              if dd_.is_file(): chk(sha(dd_)==man.get('dtb_sha256'), prof+' ESP board.dtb sha == manifest')
+              if ii_.is_file() and INITRD.is_file(): chk(sha(ii_)==sha(INITRD), prof+' ESP initramfs sha == standalone initramfs')
+          kconf=parse_conf(MERGED/'EFI/DebianKDE/linuxboot.conf')
+          chk('systemd.unit=graphical.target' in kconf.get('options',''), 'KDE options has systemd.unit=graphical.target')
+          chk('console=tty1' in kconf.get('options',''), 'KDE options retains kernel console=tty1 (boot_bundle --kernel-config)')
+          bconf=parse_conf(MERGED/'EFI/BOOT/linuxboot.conf') if (MERGED/'EFI/BOOT/linuxboot.conf').is_file() else {}
+          chk(bconf==kconf, 'BOOT fallback linuxboot.conf == KDE conf')
+          fman_p=AB/'firmware-manifest.json'
+          chk(fman_p.is_file(), 'firmware-manifest.json exists in artifacts/boot')
+          if fman_p.is_file():
+              fman=json.load(open(fman_p)); arts=fman.get('artifacts') or {}
+              core=['w202ds.fd','ramboot.img','resident/uboot-b-uefi.img','resident/manifest.json',
+                'ESP/EFI/Android/bootaa64.efi','ESP/EFI/DebianServer/bootaa64.efi','ESP/EFI/DebianKDE/bootaa64.efi',
+                'ESP/EFI/Tools/AndroidBoot.efi','ESP/EFI/Tools/HandoffProbe.efi','ESP/EFI/Tools/TouchScope.efi',
+                'efi/bin/AndroidBoot.efi','efi/bin/AndroidLk.efi','efi/bin/DebianKde.efi','efi/bin/DebianServer.efi','efi/bin/HandoffProbe.efi','efi/bin/TouchScope.efi']
+              for name in core:
+                  p=AB/name; exp=arts.get(name) or {}
+                  chk(p.is_file() and sz(p)==exp.get('bytes') and sha(p)==exp.get('sha256'), 'firmware artifact '+name+' size/sha == firmware-manifest')
+              fd=AB/'w202ds.fd'; ub=AB/'resident/uboot-b-uefi.img'
+              if fd.is_file(): chk(sz(fd)==0x200000 and fd.read_bytes()[40:44]==b'_FVH', 'w202ds.fd exactly 2MiB + _FVH')
+              if ub.is_file(): chk(sz(ub)==0x500000, 'uboot-b-uefi.img exactly 5MiB (0x500000)')
+              rep_p=AB/'resident/manifest.json'
+              if rep_p.is_file() and ub.is_file():
+                  rep=json.load(open(rep_p)); chk(rep.get('bytes')==sz(ub) and rep.get('sha256')==sha(ub), 'resident/manifest.json describes uboot-b-uefi.img')
+          def pe_ok(p):
+              try:
+                  d=Path(p).read_bytes()
+                  if len(d)<128 or d[:2]!=b'MZ': return False
+                  pe=struct.unpack_from('<I',d,60)[0]
+                  return pe+94<=len(d) and d[pe:pe+4]==b'PE\0\0' and struct.unpack_from('<H',d,pe+4)[0]==0xaa64 and struct.unpack_from('<H',d,pe+24)[0]==0x20b and struct.unpack_from('<H',d,pe+92)[0]==10
+              except Exception: return False
+          for rel in sorted(expected):
+              if rel.lower().endswith('.efi'): chk(pe_ok(MERGED/rel), 'ESP EFI PE/AArch64 '+rel)
+          for rel in ('EFI/Android/bootaa64.efi','EFI/DebianServer/bootaa64.efi','EFI/DebianKDE/bootaa64.efi','EFI/Tools/AndroidBoot.efi','EFI/Tools/HandoffProbe.efi','EFI/Tools/TouchScope.efi'):
+              a=AB/'ESP'/rel; b=MERGED/rel
+              chk(a.is_file() and b.is_file() and sha(a)==sha(b), 'loader ESP tree == merged ESP: '+rel)
+          chk((MERGED/'EFI/BOOT/BOOTAA64.EFI').is_file() and sha(MERGED/'EFI/BOOT/BOOTAA64.EFI')==sha(MERGED/'EFI/DebianKDE/bootaa64.efi'), 'BOOTAA64.EFI == DebianKDE loader')
+          ubmod=Path('devices/w202ds/boot/lk/firmware/uboot-mod.bin')
+          chk(ubmod.is_file() and sha(ubmod)=='a5686ba136bb845536aa2ef811b9c643a1bdac231ee838f36d159979c530c8b3', 'uboot-mod.bin present, sha == step27 pinned a5686ba1...')
+          print('BOOT COMPLETENESS FAILS',fails, flush=True)
+          raise SystemExit(1 if fails else 0)
+          PYBOOT
       - name: Upload gate2 rootfs to release
         timeout-minutes: 20
         working-directory: reimuks
@@ -795,28 +976,128 @@ jobs:
           (cd /tmp/gate2-rootfs-split && for f in ./*; do echo "uploading $f"; gh release upload "$TAG" --repo "$REPO" "$f" --clobber; done)
           for part in /tmp/gate2-rootfs-split/*.part*; do b=$(basename "$part"); remote=$(gh release view "$TAG" --repo "$REPO" --json assets --jq ".assets[] | select(.name==\"$b\") | .size"); local=$(stat -c%s "$part"); [ "$remote" = "$local" ] || { echo "::error::uploaded size mismatch $b remote=$remote local=$local"; exit 1; }; echo "verified asset $b ($local bytes)"; done
       - name: Upload gate2 boot artifacts to release
-        timeout-minutes: 10
+        timeout-minutes: 15
         working-directory: reimuks
         env:
           GH_TOKEN: ${{ secrets.GH_PAT_PRIVATE }}
         run: |
           set -e
           TAG="$GATE2_BOOT_TAG"; REPO=likesunday-chen/w202ds-cloud-build
-          test -f build/boards/w202ds/kernel/manifest.json
-          test -f build/boards/w202ds/kernel-export/desktop/identity.json
-          mkdir -p /tmp/gate2-boot-export
-          find build/boards/w202ds -type f \( -name '*.fd' -o -name '*.cpio.lz4' -o -name '*.img' -o -name '*.efi' -o -name 'esp.img.json' \) | sort > /tmp/boot-files.txt
-          echo build/boards/w202ds/kernel/manifest.json >> /tmp/boot-files.txt
-          echo build/boards/w202ds/kernel-export/desktop/identity.json >> /tmp/boot-files.txt
-          [ "$(wc -l < /tmp/boot-files.txt)" -ge 3 ]
-          grep -q '\.fd$' /tmp/boot-files.txt || { echo "::error::no .fd boot artifact found"; exit 1; }
-          wc -l /tmp/boot-files.txt; head -60 /tmp/boot-files.txt
-          tar czf "/tmp/gate2-boot-export/${TAG}.tar.gz" -T /tmp/boot-files.txt --transform 's#^build/boards/w202ds/##'
-          test -s "/tmp/gate2-boot-export/${TAG}.tar.gz"
-          cd /tmp/gate2-boot-export
+          # Stage an explicit, complete file set. The old find-pattern upload
+          # (*.fd/*.img/*.efi/*.cpio.lz4/esp.img.json only) silently dropped the
+          # DTB, modules.tar, kernel Image/config, firmware manifests,
+          # linuxboot.conf/payload.bin and the whole ESP payload tree.
+          STAGE=/tmp/gate2-boot-export/stage
+          rm -rf /tmp/gate2-boot-export; mkdir -p "$STAGE/artifacts/boot/resident" "$STAGE/artifacts/boot/efi/bin" "$STAGE/kernel" "$STAGE/kernel-export/desktop"
+          ART=build/boards/w202ds/artifacts; AB="$ART/boot"; RT=build/boards/w202ds/kernel-export/desktop
+          for f in esp.img esp.img.json initramfs-arm64.cpio.lz4 initramfs.manifest.json; do test -s "$ART/$f" || { echo "::error::staging source missing/empty: $ART/$f"; exit 1; }; cp "$ART/$f" "$STAGE/artifacts/$f"; done
+          for f in w202ds.fd ramboot.img firmware-manifest.json; do test -s "$AB/$f" || { echo "::error::staging source missing/empty: $AB/$f"; exit 1; }; cp "$AB/$f" "$STAGE/artifacts/boot/$f"; done
+          for f in uboot-b-uefi.img manifest.json; do test -s "$AB/resident/$f" || { echo "::error::staging source missing/empty: $AB/resident/$f"; exit 1; }; cp "$AB/resident/$f" "$STAGE/artifacts/boot/resident/$f"; done
+          if [ -f "$AB/ramboot-uefi.bin" ]; then cp "$AB/ramboot-uefi.bin" "$STAGE/artifacts/boot/ramboot-uefi.bin"; echo "included ramboot-uefi.bin"; fi
+          if [ -f "$AB/verification.json" ]; then cp "$AB/verification.json" "$STAGE/artifacts/boot/verification.json"; fi
+          if [ -f "$AB/efi/efi-build.json" ]; then mkdir -p "$STAGE/artifacts/boot/efi"; cp "$AB/efi/efi-build.json" "$STAGE/artifacts/boot/efi/efi-build.json"; fi
+          cp -a "$AB/ESP" "$STAGE/artifacts/boot/ESP"
+          cp "$AB"/efi/bin/*.efi "$STAGE/artifacts/boot/efi/bin/"
+          cp -a /tmp/gate2-esp-tree "$STAGE/esp-tree"
+          cp build/boards/w202ds/kernel/manifest.json "$STAGE/kernel/manifest.json"
+          for f in identity.json Image config w202ds-server.dtb modules.tar; do test -s "$RT/$f" || { echo "::error::staging source missing/empty: $RT/$f"; exit 1; }; cp "$RT/$f" "$STAGE/kernel-export/desktop/$f"; done
+          test -s devices/w202ds/boot/lk/firmware/uboot-mod.bin
+          cp devices/w202ds/boot/lk/firmware/uboot-mod.bin "$STAGE/artifacts/boot/uboot-mod.bin"
+          python3 -u - "$STAGE" "$ROOT_PARTUUID" "${{ github.run_id }}" <<'PYSTAGE'
+          import sys, os, json, hashlib, struct, zlib
+          from pathlib import Path
+          stage=Path(sys.argv[1]); root_uuid=sys.argv[2]; runid=sys.argv[3]
+          fails=[]
+          def chk(c,m):
+              print(('PASS ' if c else 'FAIL ')+m, flush=True)
+              if not c: fails.append(m)
+          def sha(p): return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+          def sz(p):
+              try: return Path(p).stat().st_size
+              except OSError: return -1
+          K=stage/'kernel-export/desktop'; A=stage/'artifacts'; AB=A/'boot'
+          man=json.load(open(stage/'kernel/manifest.json'))
+          chk(sha(K/'Image')==man.get('image_sha256'), 'staged Image sha == manifest.image_sha256')
+          chk(sha(K/'w202ds-server.dtb')==man.get('dtb_sha256'), 'staged DTB sha == manifest.dtb_sha256')
+          chk(sha(K/'modules.tar')==man.get('modules_sha256'), 'staged modules.tar sha == manifest.modules_sha256')
+          chk(sha(A/'initramfs-arm64.cpio.lz4')==json.load(open(A/'initramfs.manifest.json')).get('sha256'), 'staged initramfs sha == initramfs.manifest.json')
+          chk(sz(AB/'resident/uboot-b-uefi.img')==5242880, 'staged uboot-b-uefi.img exactly 5242880 bytes')
+          chk(sz(AB/'w202ds.fd')==2097152 and (AB/'w202ds.fd').read_bytes()[40:44]==b'_FVH', 'staged w202ds.fd 2MiB _FVH')
+          chk(sha(AB/'uboot-mod.bin')=='a5686ba136bb845536aa2ef811b9c643a1bdac231ee838f36d159979c530c8b3', 'staged uboot-mod.bin sha pinned (LK baseline input, NOT a partition image)')
+          rec=json.load(open(A/'esp.img.json'))
+          chk(sz(A/'esp.img')==536870912 and sha(A/'esp.img')==rec.get('sha256'), 'staged esp.img 512MiB sha == esp.img.json')
+          tree=stage/'esp-tree'
+          tf={p.relative_to(tree).as_posix():p for p in tree.rglob('*') if p.is_file()}
+          chk(set(tf)==set(rec.get('files',{})), 'staged esp-tree file set == esp.img.json (%d files)'%len(tf))
+          for rel,meta in (rec.get('files') or {}).items():
+              p=tf.get(rel); chk(p is not None and sz(p)==meta.get('bytes') and sha(p)==meta.get('sha256'), 'staged esp-tree '+rel)
+          for prof in ('DebianKDE','DebianServer'):
+              conf={}
+              for line in (tree/'EFI'/prof/'linuxboot.conf').read_text().splitlines():
+                  if '=' in line: k,v=line.split('=',1); conf[k.strip()]=v.strip()
+              chk(conf.get('root-partuuid')==root_uuid, 'staged '+prof+' linuxboot.conf root-partuuid')
+              for kk in ('kernel','initramfs','dtb','metadata'):
+                  chk((tree/conf.get(kk,'').lstrip('/')).is_file(), 'staged '+prof+' conf target '+kk)
+          # Flashing map + inventory, generated from the actual staged files.
+          rels=sorted(p.relative_to(stage).as_posix() for p in stage.rglob('*') if p.is_file())
+          lines=[l for l in (stage/'BOOT_SHA256SUMS.txt').read_text().splitlines()] if (stage/'BOOT_SHA256SUMS.txt').exists() else []
+          readme=[
+            'W202DS gate2 boot v17 - complete flashable boot package (run %s)'%runid,
+            'kernel release: %s'%man.get('release'),
+            'rootfs PARTUUID baked into every linuxboot.conf: %s'%root_uuid,
+            '',
+            'FLASH MAP (partition payloads, no GPT in this tar):',
+            '  artifacts/boot/resident/uboot-b-uefi.img (5242880 bytes, sha256 %s)'%sha(AB/'resident/uboot-b-uefi.img'),
+            '    -> uboot_b partition ONLY (5 MiB LK container). Do NOT flash boot_a.',
+            '  artifacts/esp.img (536870912 bytes, sha256 %s)'%sha(A/'esp.img'),
+            '    -> esp partition (512 MiB FAT32). Contains loaders + LinuxBoot payloads.',
+            '    Equivalent tree: esp-tree/ (copy esp-tree/EFI/... onto an existing ESP to',
+            '    preserve EFI/BOOT/pj4edk/settings*.bin + config.json; whole-esp.img flash resets them).',
+            '  artifacts/boot/w202ds.fd (2097152 bytes) + ramboot.img: UEFI FD payload for',
+            '    RAMBoot/fastboot staging tests; the resident flash image above already embeds them.',
+            '  artifacts/boot/uboot-mod.bin: LK baseline INPUT used to package uboot-b-uefi.img.',
+            '    Do NOT flash it directly to any partition.',
+            '  kernel-export/desktop/{Image,w202ds-server.dtb,modules.tar,config}: standalone',
+            '    kernel/DTB/modules matching kernel/manifest.json (also embedded in esp-tree).',
+            '  rootfs release parts (gate2-rootfs-v17) are flashed separately to the linux',
+            '    partition whose PARTUUID is the root_partuuid above. If the GPT linux',
+            '    partition is recreated, its PARTUUID changes: regenerate esp.img (boot_bundle.py',
+            '    --root-partuuid <new>) or update linuxboot.conf root-partuuid= on the ESP.',
+            '',
+            'STAGED FILES (sha256  bytes  path):']
+          for rel in rels:
+              p=stage/rel; readme.append('%s  %d  %s'%(sha(p),sz(p),rel))
+          (stage/'README_BOOT_FLASH.txt').write_text('\n'.join(readme)+'\n')
+          sums=['%s  %s'%(sha(stage/r),r) for r in rels]+['%s  %s'%(sha(stage/'README_BOOT_FLASH.txt'),'README_BOOT_FLASH.txt')]
+          (stage/'BOOT_SHA256SUMS.txt').write_text('\n'.join(sorted(sums,key=lambda x:x.split('  ',1)[1]))+'\n')
+          print('STAGED FAILS',fails, flush=True)
+          raise SystemExit(1 if fails else 0)
+          PYSTAGE
+          mkdir -p /tmp/gate2-boot-export/out
+          tar czf "/tmp/gate2-boot-export/out/${TAG}.tar.gz" -C "$STAGE" .
+          test -s "/tmp/gate2-boot-export/out/${TAG}.tar.gz"
+          python3 -u - "/tmp/gate2-boot-export/out/${TAG}.tar.gz" <<'PYTAR'
+          import sys, tarfile
+          p=sys.argv[1]; names=[n.lstrip('./') for n in tarfile.open(p).getnames()]
+          req=['artifacts/esp.img','artifacts/esp.img.json','artifacts/initramfs-arm64.cpio.lz4','artifacts/initramfs.manifest.json',
+           'artifacts/boot/w202ds.fd','artifacts/boot/ramboot.img','artifacts/boot/firmware-manifest.json','artifacts/boot/resident/uboot-b-uefi.img','artifacts/boot/resident/manifest.json','artifacts/boot/uboot-mod.bin',
+           'artifacts/boot/ESP/EFI/DebianKDE/bootaa64.efi','artifacts/boot/ESP/EFI/DebianServer/bootaa64.efi','artifacts/boot/ESP/EFI/Android/bootaa64.efi','artifacts/boot/efi/bin/DebianKde.efi',
+           'esp-tree/EFI/DebianKDE/linuxboot.conf','esp-tree/EFI/DebianKDE/Image','esp-tree/EFI/DebianKDE/initramfs.cpio.lz4','esp-tree/EFI/DebianKDE/board.dtb','esp-tree/EFI/DebianKDE/payload.bin',
+           'esp-tree/EFI/DebianServer/linuxboot.conf','esp-tree/EFI/BOOT/BOOTAA64.EFI','esp-tree/EFI/BOOT/linuxboot.conf',
+           'kernel/manifest.json','kernel-export/desktop/identity.json','kernel-export/desktop/Image','kernel-export/desktop/w202ds-server.dtb','kernel-export/desktop/modules.tar','kernel-export/desktop/config',
+           'README_BOOT_FLASH.txt','BOOT_SHA256SUMS.txt']
+          missing=[r for r in req if r not in names]
+          print('tar entries:',len(names)); print('\n'.join(sorted(names)))
+          if missing: print('MISSING FROM TAR:',missing); raise SystemExit(1)
+          print('PASS all required entries present in boot tar')
+          PYTAR
+          tar tzvf "/tmp/gate2-boot-export/out/${TAG}.tar.gz" | head -n 80
+          cd /tmp/gate2-boot-export/out
           ls -lh
           sha256sum "${TAG}.tar.gz" > SHA256SUMS.boot
-          gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1 || gh release create "$TAG" --repo "$REPO" --title "gate2 boot v17 (uboot/UEFI FD, esp, initramfs)" --notes "gate2-full-v17-gate3 run ${{ github.run_id }}"
+          cat SHA256SUMS.boot
+          gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1 || gh release create "$TAG" --repo "$REPO" --title "gate2 boot v17 (complete ESP payload + uboot_b)" --notes "gate2-full-v17-gate3 run ${{ github.run_id }} root_partuuid=$ROOT_PARTUUID"
           for name in $(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name'); do case "$name" in ${TAG}.tar.gz|SHA256SUMS.boot) echo "deleting stale asset $name"; gh release delete-asset "$TAG" "$name" --repo "$REPO" --yes;; esac; done
           for f in ./*; do echo "uploading $f"; gh release upload "$TAG" --repo "$REPO" "$f" --clobber; done
+          gh release edit "$TAG" --repo "$REPO" --title "gate2 boot v17 (complete ESP payload + uboot_b)" --notes "gate2-full-v17-gate3 run ${{ github.run_id }} root_partuuid=$ROOT_PARTUUID kernel=$(python3 -c "import json;print(json.load(open('../stage/kernel/manifest.json')).get('release',''))")" || echo "::warning::release notes edit failed (assets already uploaded)"
           remote=$(gh release view "$TAG" --repo "$REPO" --json assets --jq ".assets[] | select(.name==\"${TAG}.tar.gz\") | .size"); local=$(stat -c%s "${TAG}.tar.gz"); [ "$remote" = "$local" ] || { echo "::error::boot tar size mismatch remote=$remote local=$local"; exit 1; }; echo "verified boot asset (${local} bytes)"
